@@ -12,6 +12,7 @@
 
 #include "compute_fabric/core/identifiers.h"
 #include "compute_fabric/core/status.h"
+#include "compute_fabric/core/time_util.h"
 #include "compute_fabric/executor/executor.h"
 #include "compute_fabric/net/channel.h"
 #include "compute_fabric/net/socket.h"
@@ -104,6 +105,7 @@ struct CoreCommand {
   };
 
   Kind kind = Kind::Sweep;
+  int64_t received_ms = now_millis();  // when the reader took it off the wire
   std::shared_ptr<NodeConn> node_conn;
   std::shared_ptr<ClientConn> client_conn;
   uint64_t request_id = 0;
@@ -189,6 +191,7 @@ class Coordinator {
   void connection_reaper_loop();
   void retire_node_connection(const std::shared_ptr<NodeConn>& conn);
   void retire_client_connection(const std::shared_ptr<ClientConn>& conn);
+  void refuse_connection(const std::string& peer_kind, const std::string& why);
 
   // ---- core processing ----
   void process(const CoreCommand& cmd);
@@ -218,12 +221,19 @@ class Coordinator {
   // Attempts made for a task across coordinator restarts, however they ended.
   uint32_t attempts_used(const ComputeTaskId& task_id) const;
   void release_task_reservation(const ComputeTaskId& task_id);
+  bool cancel_requested(const ComputeTaskId& task_id) const;
+  void register_state_locations(const ComputeTask& task);
+  // Ends the active attempts of a node session that is over and requeues or
+  // fails their tasks.
+  void requeue_attempts_of(const NodeId& node_id);
   void on_task_succeeded_recursive(const ComputeTaskId& id);
   std::map<ComputeTaskId, ComputeTask> graph_to_tasks() const;
   std::map<ComputeTaskId, TaskState> graph_states() const;
   void schedule_ready_tasks();
   void handle_node_loss(const NodeId& node_id);
-  void persist();
+  // Writes the durable state. A failed write is repeated by the sweep.
+  Result<void> persist();
+  void respond_error(const CoreCommand& cmd, const std::string& error);
   void respond_client(const CoreCommand& cmd, uint16_t message_type,
                       const std::vector<uint8_t>& payload);
   void respond_node(const CoreCommand& cmd, uint16_t message_type,
@@ -253,7 +263,7 @@ class Coordinator {
   std::map<ComputeTaskId, int64_t> ready_at_ms_;
   std::map<ComputeTaskId, int64_t> dispatch_at_ms_;
   std::map<ComputeTaskId, bool> cancel_requested_;
-  std::map<ComputeTaskId, PlacementDecision> last_placements_;
+  std::map<ComputeTaskId, std::string> reported_wait_;  // last wait reason
   std::map<ComputeTaskId, StoredPlacement> placement_records_;
   std::map<ComputeTaskId, ReservationId> task_reservation_;
   std::map<ReservationId, ExecutionAttempt> attempt_by_reservation_;
@@ -295,6 +305,11 @@ class Coordinator {
 
   Telemetry telemetry_;
   uint64_t placement_sequence_ = 0;
+  // Every command received before this moment has been processed. Timeouts are
+  // measured against it, so a report waiting in the queue is not overdue.
+  int64_t processed_until_ms_ = 0;
+  bool persist_failed_ = false;
+  int64_t persist_retry_at_ms_ = 0;
   std::shared_ptr<ContextStateProvider> context_provider_;
 
   friend struct CoreCommand;

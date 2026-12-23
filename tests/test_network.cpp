@@ -335,3 +335,44 @@ TEST(net_listener_connect_refused) {
   auto sock = net::TcpSocket::connect("127.0.0.1", 1, 500);
   EXPECT_TRUE(sock.failed());
 }
+
+TEST(net_listen_address_has_to_be_numeric) {
+  net::sockets_init();
+  // A name that is not resolved here must not open every interface instead.
+  auto listener = net::TcpListener::bind("localhost", 0, 8);
+  EXPECT_TRUE(listener.failed());
+  EXPECT_EQ(listener.error().code(), ErrorCode::InvalidArgument);
+}
+
+TEST(net_port_in_use_is_refused) {
+  net::sockets_init();
+  auto first = net::TcpListener::bind("127.0.0.1", 0, 8);
+  EXPECT_TRUE(first.ok());
+  auto second = net::TcpListener::bind("127.0.0.1", first.value().port(), 8);
+  EXPECT_TRUE(second.failed());
+  first.value().close();
+}
+
+TEST(net_close_ends_a_blocked_receive) {
+  net::sockets_init();
+  auto listener = net::TcpListener::bind("127.0.0.1", 0, 8);
+  EXPECT_TRUE(listener.ok());
+  auto client = net::TcpSocket::connect("127.0.0.1", listener.value().port(), 5000);
+  EXPECT_TRUE(client.ok());
+  auto server = listener.value().accept(5000);
+  EXPECT_TRUE(server.ok());
+  net::Channel channel(server.take());
+  std::atomic<bool> entered{false};
+  std::thread reader([&] {
+    entered.store(true);
+    (void)channel.recv_frame(8000, proto::kMaxFramePayload);
+  });
+  while (!entered.load()) std::this_thread::yield();
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  const int64_t t0 = now_millis();
+  channel.close();
+  reader.join();
+  EXPECT_LE(now_millis() - t0, 2000);
+  client.value().close();
+  listener.value().close();
+}

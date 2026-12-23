@@ -450,7 +450,9 @@ void NodeRuntime::completion_loop() {
     if (item.outcome.state == AttemptState::Succeeded) {
       send_complete(item.attempt_id, item.task_id, item.reservation_id,
                     item.outcome);
-    } else if (item.outcome.state == AttemptState::Cancelled) {
+    } else if (item.outcome.state == AttemptState::Cancelled ||
+               item.outcome.failure_kind == FailureKind::Cancelled) {
+      // A kernel that stops on its cancellation token returns a failed outcome.
       send_cancelled(item.attempt_id, item.task_id, item.reservation_id,
                      item.outcome.failure_reason);
     } else {

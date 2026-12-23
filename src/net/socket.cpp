@@ -149,6 +149,9 @@ class ActiveSocketOperation {
 void native_shutdown(SocketHandle h) {
 #if defined(_WIN32)
   ::shutdown(h, SD_BOTH);
+  // shutdown() only ends later calls on Windows. A receive that is already
+  // blocked keeps waiting for its timeout unless its I/O is cancelled.
+  ::CancelIoEx(reinterpret_cast<HANDLE>(h), nullptr);
 #else
   ::shutdown(h, SHUT_RDWR);
 #endif
@@ -571,6 +574,16 @@ TcpListener& TcpListener::operator=(TcpListener&& o) noexcept {
 Result<TcpListener> TcpListener::bind(const std::string& host, uint16_t port,
                                       int backlog) {
   sockets_init();
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  addr.sin_addr.s_addr = INADDR_ANY;
+  // An address that cannot be parsed must not fall back to every interface.
+  if (host != "0.0.0.0" && !host.empty() &&
+      inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
+    return Error(ErrorCode::InvalidArgument,
+                 "listen address is not a numeric IPv4 address: " + host);
+  }
 #if defined(_WIN32)
   SOCKET h = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 #else
@@ -580,20 +593,14 @@ Result<TcpListener> TcpListener::bind(const std::string& host, uint16_t port,
     return Error(ErrorCode::NetworkError, "socket() failed: " + last_error_str());
   }
   int one = 1;
+#if defined(_WIN32)
+  // SO_REUSEADDR on Windows lets a second listener take a port that is in use.
+  setsockopt(h, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+             reinterpret_cast<const char*>(&one), sizeof(one));
+#else
   setsockopt(h, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one),
              sizeof(one));
-
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_port = htons(port);
-#if defined(_WIN32)
-  addr.sin_addr.s_addr = INADDR_ANY;
-#else
-  addr.sin_addr.s_addr = INADDR_ANY;
 #endif
-  if (host != "0.0.0.0" && !host.empty()) {
-    inet_pton(AF_INET, host.c_str(), &addr.sin_addr);
-  }
   if (::bind(h, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
     std::string e = last_error_str();
 #if defined(_WIN32)

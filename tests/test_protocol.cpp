@@ -257,3 +257,14 @@ TEST(protocol_crc32_known_vector) {
   uint32_t crc = Crc32::compute("123456789", 9);
   EXPECT_EQ(crc, 0xCBF43926u);
 }
+
+TEST(protocol_task_list_can_exceed_the_small_list_bound) {
+  proto::TaskListResponse m;
+  m.tasks.resize((1u << 16) + 1);
+  proto::BinaryWriter w;
+  proto::serialize(w, m);
+  proto::BinaryReader r(w.bytes());
+  auto out = proto::deserialize_task_list_response(r);
+  EXPECT_TRUE(out.ok());
+  if (out.ok()) EXPECT_EQ(out.value().tasks.size(), m.tasks.size());
+}

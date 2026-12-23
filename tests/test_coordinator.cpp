@@ -1,8 +1,11 @@
 #include "framework.h"
 
+#include <fstream>
 #include <memory>
+#include <string>
 #include <thread>
 
+#include "compute_fabric/cli/cli.h"
 #include "compute_fabric/coordinator/coordinator.h"
 #include "compute_fabric/net/client.h"
 #include "compute_fabric/node/node_runtime.h"
@@ -646,10 +649,11 @@ TEST(coordinator_cuda_placement_via_fabric) {
 namespace {
 
 // A node connection scripted by the test: it registers, receives dispatches,
-// and reports whatever the test tells it to. It never heartbeats.
+// and reports whatever the test tells it to. It heartbeats only on request.
 struct ScriptedNode {
   std::unique_ptr<net::Channel> ch;
   NodeId id = Id128::random();
+  proto::NodeRegisterAck session;
   uint64_t request = 10;
 
   bool join(uint16_t node_port) {
@@ -682,7 +686,53 @@ struct ScriptedNode {
                          rw.bytes(), 5000).failed()) {
       return false;
     }
-    return wait_for(proto::kNodeRegisterAck, nullptr, 10000);
+    std::vector<uint8_t> payload;
+    if (!wait_for(proto::kNodeRegisterAck, &payload, 10000)) return false;
+    proto::BinaryReader r(payload);
+    auto ack = proto::deserialize_node_register_ack(r);
+    if (ack.failed()) return false;
+    session = ack.value();
+    return true;
+  }
+
+  // Returns whether the coordinator accepted the heartbeat.
+  bool heartbeat() {
+    proto::NodeHeartbeat hb;
+    hb.node_id = id;
+    hb.session_id = session.session_id;
+    hb.session_epoch = session.session_epoch;
+    hb.coordinator_epoch = session.coordinator_epoch;
+    proto::BinaryWriter w;
+    proto::serialize(w, hb);
+    (void)ch->send_message(proto::kNodeHeartbeat, proto::SenderKind::Node, id,
+                           ++request, w.bytes(), 5000);
+    std::vector<uint8_t> payload;
+    if (!wait_for(proto::kNodeHeartbeatAck, &payload, 5000)) return false;
+    proto::BinaryReader r(payload);
+    auto ack = proto::deserialize_node_heartbeat_ack(r);
+    return ack.ok() && ack.value().accepted;
+  }
+
+  bool cancelled(const proto::DispatchAttempt& d) {
+    proto::AttemptCancelled ca;
+    ca.attempt_id = d.attempt_id;
+    ca.task_id = d.task.id;
+    ca.reservation_id = d.reservation_id;
+    ca.coordinator_epoch = d.coordinator_epoch;
+    ca.reason = "scripted cancellation";
+    proto::BinaryWriter w;
+    proto::serialize(w, ca);
+    return ch->send_message(proto::kAttemptCancelled, proto::SenderKind::Node,
+                            id, ++request, w.bytes(), 5000).ok();
+  }
+
+  // Waits for the request to stop the attempt `d`.
+  bool told_to_cancel(const proto::DispatchAttempt& d, int64_t timeout_ms) {
+    std::vector<uint8_t> payload;
+    if (!wait_for(proto::kAttemptCancel, &payload, timeout_ms)) return false;
+    proto::BinaryReader r(payload);
+    auto m = proto::deserialize_attempt_cancel(r);
+    return m.ok() && m.value().attempt_id == d.attempt_id;
   }
 
   bool wait_for(uint16_t type, std::vector<uint8_t>* payload,
@@ -768,6 +818,8 @@ struct ScriptedFabric {
   std::unique_ptr<Coordinator> coord;
   uint16_t nport = 0;
   uint16_t cport = 0;
+  int64_t dispatch_timeout_ms = 5000;
+  std::string telemetry_path;
 
   void start() {
     CoordinatorConfig cfg;
@@ -775,6 +827,8 @@ struct ScriptedFabric {
     cfg.node_port = 0;
     cfg.client_port = 0;
     cfg.heartbeat_timeout_ms = 60000;  // scripted nodes never heartbeat
+    cfg.dispatch_timeout_ms = dispatch_timeout_ms;
+    cfg.telemetry_path = telemetry_path;
     coord = std::make_unique<Coordinator>(cfg);
     auto ports = coord->start();
     EXPECT_TRUE(ports.ok());
@@ -1101,4 +1155,399 @@ TEST(coordinator_task_submitted_after_its_dependency_succeeded_runs) {
   EXPECT_TRUE(c->submit(second.workload, "w", second).value().accepted);
   EXPECT_EQ(wait_state(*c, second.id, {TaskState::Succeeded, TaskState::Failed}, 5000),
             TaskState::Succeeded);
+}
+
+// ---------------------------------------------------------------------------
+// Cancellation, drain, deadlines and restarts.
+// ---------------------------------------------------------------------------
+namespace {
+
+// The number of lines of a telemetry file that contain both texts.
+int telemetry_lines(const std::string& path, const std::string& event,
+                    const std::string& subject) {
+  std::ifstream in(path);
+  std::string line;
+  int count = 0;
+  while (std::getline(in, line)) {
+    if (line.find(event) != std::string::npos &&
+        line.find(subject) != std::string::npos) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+int run_cli(std::vector<const char*> args) {
+  args.insert(args.begin(), "compute-fabric");
+  return cli_main(static_cast<int>(args.size()), args.data());
+}
+
+}  // namespace
+
+TEST(coordinator_task_expires_at_its_wall_clock_deadline) {
+  ScriptedFabric f;  // no nodes: the task waits until its deadline
+  f.start();
+  auto c = f.client();
+  auto task = mk_task("deadline");
+  task.has_deadline = true;
+  task.deadline_epoch_ms = unix_millis() + 200;
+  EXPECT_TRUE(c->submit(task.workload, "w", task).value().accepted);
+  EXPECT_EQ(wait_state(*c, task.id, {TaskState::Expired}, 3000), TaskState::Expired);
+
+  auto later = mk_task("later-deadline");
+  later.has_deadline = true;
+  later.deadline_epoch_ms = unix_millis() + 600000;
+  EXPECT_TRUE(c->submit(later.workload, "w", later).value().accepted);
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  EXPECT_EQ(c->inspect(later.id).value().state, TaskState::Ready);
+}
+
+TEST(coordinator_drain_outlasts_heartbeats_and_a_new_session) {
+  ScriptedFabric f;
+  f.start();
+  auto c = f.client();
+  ScriptedNode node;
+  EXPECT_TRUE(node.join(f.nport));
+  EXPECT_TRUE(c->drain(node.id, true).value().accepted);
+  EXPECT_TRUE(node.heartbeat());
+  auto task = mk_task("drained");
+  EXPECT_TRUE(c->submit(task.workload, "w", task).value().accepted);
+  proto::DispatchAttempt d;
+  EXPECT_FALSE(node.next_dispatch(d, 400));
+
+  node.leave();
+  ScriptedNode again;
+  again.id = node.id;
+  EXPECT_TRUE(again.join(f.nport));
+  EXPECT_FALSE(again.next_dispatch(d, 400));
+
+  EXPECT_TRUE(c->drain(node.id, false).value().accepted);
+  EXPECT_TRUE(again.next_dispatch(d, 5000));
+  again.leave();
+}
+
+TEST(coordinator_cancelled_running_task_is_not_retried) {
+  ScriptedFabric f;
+  f.start();
+  auto c = f.client();
+  auto task = retryable_task("cancelled-running", 3);
+  ScriptedNode node;
+  EXPECT_TRUE(node.join(f.nport));
+  EXPECT_TRUE(c->submit(task.workload, "w", task).value().accepted);
+  proto::DispatchAttempt d;
+  EXPECT_TRUE(node.next_dispatch(d));
+  node.started(d);
+  EXPECT_EQ(wait_state(*c, task.id, {TaskState::Running}, 5000), TaskState::Running);
+  EXPECT_TRUE(c->cancel(task.id).ok());
+  EXPECT_TRUE(node.told_to_cancel(d, 5000));
+
+  // The attempt fails before the cancellation takes effect on the node.
+  EXPECT_TRUE(node.failed(d));
+  EXPECT_FALSE(node.next_dispatch(d, 500));
+  EXPECT_EQ(c->inspect(task.id).value().state, TaskState::Cancelled);
+  node.leave();
+}
+
+TEST(coordinator_cancel_ends_a_task_that_a_node_is_running) {
+  Fixture f;
+  f.start();
+  f.add_node(1);
+  auto c = f.client();
+  EXPECT_TRUE(c->wait_for_nodes(1, 10000));
+  auto task = retryable_task("long", 3);
+  task.kernel_param_n = 60u * 1000u * 1000u;
+  EXPECT_TRUE(c->submit(task.workload, "w", task).value().accepted);
+  EXPECT_EQ(wait_state(*c, task.id, {TaskState::Running, TaskState::Succeeded}, 10000),
+            TaskState::Running);
+  EXPECT_TRUE(c->cancel(task.id).ok());
+  EXPECT_EQ(wait_state(*c, task.id,
+                       {TaskState::Cancelled, TaskState::Succeeded, TaskState::Failed},
+                       10000),
+            TaskState::Cancelled);
+  auto insp = c->inspect(task.id);
+  EXPECT_EQ(insp.value().attempts.size(), 1ull);
+  EXPECT_EQ(insp.value().attempts[0].state, AttemptState::Cancelled);
+}
+
+TEST(coordinator_dependents_of_a_task_cancelled_while_running_fail) {
+  ScriptedFabric f;
+  f.start();
+  auto c = f.client();
+  auto upstream = mk_task("cancelled-while-running");
+  auto child = mk_task("child");
+  child.dependencies = {upstream.id};
+  ScriptedNode node;
+  EXPECT_TRUE(node.join(f.nport));
+  EXPECT_TRUE(c->submit(upstream.workload, "w", upstream).value().accepted);
+  EXPECT_TRUE(c->submit(child.workload, "w", child).value().accepted);
+  proto::DispatchAttempt d;
+  EXPECT_TRUE(node.next_dispatch(d));
+  node.started(d);
+  EXPECT_EQ(wait_state(*c, upstream.id, {TaskState::Running}, 5000), TaskState::Running);
+  EXPECT_TRUE(c->cancel(upstream.id).ok());
+  EXPECT_TRUE(node.cancelled(d));
+  EXPECT_EQ(wait_state(*c, child.id, {TaskState::Failed}, 3000), TaskState::Failed);
+  node.leave();
+}
+
+TEST(coordinator_cancel_of_a_dispatched_task_reaches_the_node) {
+  ScriptedFabric f;
+  f.start();
+  auto c = f.client();
+  auto task = mk_task("cancelled-dispatched");
+  ScriptedNode node;
+  EXPECT_TRUE(node.join(f.nport));
+  EXPECT_TRUE(c->submit(task.workload, "w", task).value().accepted);
+  proto::DispatchAttempt d;
+  EXPECT_TRUE(node.next_dispatch(d));
+  auto r = c->cancel(task.id);
+  EXPECT_TRUE(r.ok() && r.value().cancelled);
+  EXPECT_TRUE(node.told_to_cancel(d, 1500));
+  EXPECT_EQ(c->inspect(task.id).value().state, TaskState::Cancelled);
+  node.leave();
+}
+
+TEST(coordinator_dispatch_timeout_uses_the_retry_budget) {
+  ScriptedFabric f;
+  f.dispatch_timeout_ms = 300;
+  f.start();
+  auto c = f.client();
+  auto task = mk_task("never-started");  // one attempt is allowed
+  ScriptedNode node;
+  EXPECT_TRUE(node.join(f.nport));
+  EXPECT_TRUE(c->submit(task.workload, "w", task).value().accepted);
+  proto::DispatchAttempt d;
+  EXPECT_TRUE(node.next_dispatch(d));
+  EXPECT_TRUE(node.told_to_cancel(d, 3000));
+  EXPECT_EQ(wait_state(*c, task.id, {TaskState::Failed}, 3000), TaskState::Failed);
+  auto insp = c->inspect(task.id);
+  EXPECT_EQ(insp.value().attempts.size(), 1ull);
+  EXPECT_EQ(insp.value().attempts[0].state, AttemptState::Lost);
+  node.leave();
+}
+
+TEST(coordinator_new_session_of_a_node_ends_its_old_attempts) {
+  ScriptedFabric f;
+  f.start();
+  auto c = f.client();
+  auto task = retryable_task("old-session", 2);
+  ScriptedNode node;
+  EXPECT_TRUE(node.join(f.nport));
+  EXPECT_TRUE(c->submit(task.workload, "w", task).value().accepted);
+  proto::DispatchAttempt a0;
+  EXPECT_TRUE(node.next_dispatch(a0));
+  node.started(a0);
+  EXPECT_EQ(wait_state(*c, task.id, {TaskState::Running}, 5000), TaskState::Running);
+
+  // The node process was replaced before the loss of its connection was seen.
+  ScriptedNode replacement;
+  replacement.id = node.id;
+  EXPECT_TRUE(replacement.join(f.nport));
+  proto::DispatchAttempt a1;
+  EXPECT_TRUE(replacement.next_dispatch(a1, 5000));
+  EXPECT_EQ(a1.attempt_number, 1u);
+  EXPECT_TRUE(replacement.complete(a1, "second"));
+  EXPECT_EQ(c->inspect(task.id).value().state, TaskState::Succeeded);
+  node.leave();
+  replacement.leave();
+}
+
+TEST(coordinator_disconnected_node_is_not_a_placement_candidate) {
+  ScriptedFabric f;
+  f.start();
+  auto c = f.client();
+  ScriptedNode node;
+  EXPECT_TRUE(node.join(f.nport));
+  node.leave();
+  const auto deadline = now_millis() + 5000;
+  bool gone = false;
+  while (!gone && now_millis() < deadline) {
+    auto n = c->nodes();
+    gone = n.ok() && n.value().nodes.size() == 1 && !n.value().nodes[0].connected;
+    if (!gone) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_TRUE(gone);
+  auto task = mk_task("no-node");
+  auto placement = c->placement_query(task);
+  EXPECT_TRUE(placement.ok());
+  EXPECT_FALSE(placement.value().decision.feasible);
+  EXPECT_TRUE(c->submit(task.workload, "w", task).value().accepted);
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  auto insp = c->inspect(task.id);
+  EXPECT_EQ(insp.value().state, TaskState::Ready);
+  EXPECT_TRUE(insp.value().attempts.empty());
+}
+
+TEST(coordinator_task_without_slots_is_refused) {
+  ScriptedFabric f;
+  f.start();
+  auto c = f.client();
+  auto task = mk_task("no-slots");
+  task.required_cpu_slots = 0;
+  auto r = c->submit(task.workload, "w", task);
+  EXPECT_TRUE(r.ok());
+  EXPECT_FALSE(r.value().accepted);
+  EXPECT_STR_CONTAINS(r.value().error, "slot");
+}
+
+TEST(coordinator_restart_resumes_a_waiting_retry_and_keeps_placements) {
+  ScriptedFabric f;
+  f.start();
+  auto task = retryable_task("waiting-retry", 2);
+  task.retry.retry_backoff_ms = 1000;
+  {
+    auto c = f.client();
+    ScriptedNode first;
+    EXPECT_TRUE(first.join(f.nport));
+    EXPECT_TRUE(c->submit(task.workload, "w", task).value().accepted);
+    proto::DispatchAttempt a0;
+    EXPECT_TRUE(first.next_dispatch(a0));
+    first.started(a0);
+    EXPECT_TRUE(first.failed(a0));
+    EXPECT_EQ(c->inspect(task.id).value().state, TaskState::RetryPending);
+    c->close();
+    f.coord->stop();
+    f.coord.reset();
+    first.leave();
+  }
+
+  // The store records the wait. After the restart the task leaves it again.
+  f.start();
+  auto c = f.client();
+  {
+    // The start has already written the store once more.
+    auto store = Store::open(f.store_dir, false);
+    EXPECT_TRUE(store.ok());
+    auto state = store.value()->load();
+    EXPECT_TRUE(state.ok());
+    EXPECT_EQ(state.value().placements.size(), 1ull);
+  }
+  ScriptedNode second;
+  EXPECT_TRUE(second.join(f.nport));
+  proto::DispatchAttempt a1;
+  EXPECT_TRUE(second.next_dispatch(a1, 5000));
+  EXPECT_EQ(a1.attempt_number, 1u);
+  EXPECT_TRUE(second.complete(a1, "after-restart"));
+  EXPECT_EQ(c->inspect(task.id).value().retry_count, 2u);
+  second.leave();
+}
+
+TEST(coordinator_telemetry_covers_the_recovery_and_a_wait_once) {
+  ScriptedFabric f;
+  f.start();
+  auto task = retryable_task("recovered", 2);
+  task.retry.retry_backoff_ms = 100;
+  {
+    auto c = f.client();
+    ScriptedNode node;
+    EXPECT_TRUE(node.join(f.nport));
+    EXPECT_TRUE(c->submit(task.workload, "w", task).value().accepted);
+    proto::DispatchAttempt d;
+    EXPECT_TRUE(node.next_dispatch(d));
+    node.started(d);
+    EXPECT_EQ(wait_state(*c, task.id, {TaskState::Running}, 5000), TaskState::Running);
+    c->close();
+    f.coord->stop();
+    f.coord.reset();
+    node.leave();
+  }
+  f.telemetry_path = f.store_dir + "/telemetry.jsonl";
+  f.start();
+  auto c = f.client();
+  // No node: the task becomes ready again and is placed on every sweep.
+  EXPECT_EQ(wait_state(*c, task.id, {TaskState::Ready}, 5000), TaskState::Ready);
+  std::this_thread::sleep_for(std::chrono::milliseconds(400));
+  c->close();
+  f.coord->stop();
+  f.coord.reset();
+  const std::string id = task.id.to_hex();
+  // Only the recovery itself reports the state that it found.
+  EXPECT_EQ(telemetry_lines(f.telemetry_path, "prev_state", id), 1);
+  EXPECT_EQ(telemetry_lines(f.telemetry_path, "placement.decision", id), 1);
+}
+
+TEST(coordinator_response_over_the_frame_limit_is_an_error_response) {
+  const std::string dir = unique_store_dir();
+  {
+    auto store = Store::open(dir, true);
+    EXPECT_TRUE(store.ok());
+    DurableState state;
+    // Long names make the task list larger than one frame.
+    const std::string name(60000, 'n');
+    for (size_t i = 0; i * name.size() < proto::kMaxFramePayload + name.size(); ++i) {
+      auto task = mk_task(name.c_str());
+      state.tasks[task.id] = task;
+      state.task_states[task.id] = TaskState::Succeeded;
+    }
+    EXPECT_OK(store.value()->save(state));
+  }
+  ScriptedFabric f;
+  f.store_dir = dir;
+  f.start();
+  auto c = f.client();
+  auto list = c->list("");
+  EXPECT_TRUE(list.failed());
+  EXPECT_STR_CONTAINS(list.error().message(), "frame limit");
+  // The connection is still good for the next request.
+  auto status = c->status();
+  EXPECT_TRUE(status.ok());
+}
+
+#if defined(_WIN32)
+TEST(coordinator_submit_that_cannot_be_stored_is_refused) {
+  ScriptedFabric f;
+  f.start();
+  auto c = f.client();
+  auto task = mk_task("not-stored");
+  {
+    // An open stream keeps the store file from being replaced.
+    std::ifstream reader(f.store_dir + "/coordinator.store", std::ios::binary);
+    EXPECT_TRUE(reader.good());
+    auto r = c->submit(task.workload, "w", task);
+    EXPECT_TRUE(r.ok());
+    EXPECT_FALSE(r.value().accepted);
+    EXPECT_STR_CONTAINS(r.value().error, "stored");
+    EXPECT_FALSE(c->inspect(task.id).value().found);
+
+    // Without its raised epoch in the store, a second start must fail.
+    CoordinatorConfig cfg;
+    cfg.store_dir = f.store_dir;
+    Coordinator other(cfg);
+    EXPECT_TRUE(other.start().failed());
+  }
+  // The same task is accepted once it can be stored.
+  auto r = c->submit(task.workload, "w", task);
+  EXPECT_TRUE(r.ok() && r.value().accepted);
+}
+#endif
+
+TEST(cli_task_and_workload_commands_use_the_given_id) {
+  ScriptedFabric f;  // no nodes: the task stays ready
+  f.start();
+  auto c = f.client();
+  auto task = mk_task("from-cli");
+  EXPECT_TRUE(c->submit(task.workload, "w", task).value().accepted);
+  const std::string port = std::to_string(f.cport);
+  const std::string id = task.id.to_hex();
+  const std::string workload = task.workload.to_hex();
+  EXPECT_EQ(run_cli({"task", "inspect", id.c_str(), "--client-port", port.c_str()}), 0);
+  EXPECT_EQ(run_cli({"workload", "inspect", workload.c_str(), "--client-port", port.c_str()}), 0);
+  EXPECT_EQ(run_cli({"task", "cancel", id.c_str(), "--client-port", port.c_str()}), 0);
+  EXPECT_EQ(c->inspect(task.id).value().state, TaskState::Cancelled);
+}
+
+TEST(cli_invalid_values_are_reported) {
+  ScriptedFabric f;
+  f.start();
+  auto c = f.client();
+  const std::string port = std::to_string(f.cport);
+  const std::string over = std::to_string(65536 + f.cport);
+  EXPECT_EQ(run_cli({"task", "submit", "--client-port", port.c_str(), "--kernel", "nope"}), 2);
+  EXPECT_EQ(run_cli({"task", "submit", "--client-port", port.c_str(), "--priority", "nope"}), 2);
+  EXPECT_EQ(run_cli({"task", "submit", "--client-port", port.c_str(), "--task-id", "xyz"}), 2);
+  EXPECT_EQ(run_cli({"task", "submit", "--client-port", port.c_str(), "--n", "12abc"}), 2);
+  EXPECT_EQ(run_cli({"task", "submit", "--client-port", port.c_str(), "--seed", "-1"}), 2);
+  EXPECT_EQ(run_cli({"task", "submit", "--client-port", over.c_str()}), 2);
+  EXPECT_EQ(run_cli({"task", "list", "--client-port", port.c_str(), "--state", "nope"}), 2);
+  EXPECT_TRUE(c->list("").value().tasks.empty());
 }

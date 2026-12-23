@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <cstring>
 #include <thread>
+#include <vector>
 
 #include "compute_fabric/core/time_util.h"
 
@@ -201,17 +203,51 @@ Result<void> LocalFabric::spawn(const std::string& exe_path,
     command_line += quote_windows_argument(wide_arg.value());
   }
 
-  STARTUPINFOW startup{};
-  startup.cb = sizeof(startup);
+  if (!job_) {
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (job != nullptr) job_ = std::shared_ptr<void>(job, CloseHandle);
+    if (job == nullptr ||
+        !SetInformationJobObject(job, JobObjectExtendedLimitInformation,
+                                 &limits, sizeof(limits))) {
+      const DWORD error = GetLastError();
+      job_.reset();
+      return Error(ErrorCode::LaunchError,
+                   "cannot create the job for child processes: Windows error " +
+                       std::to_string(error));
+    }
+  }
+
+  // The child is created inside the job. Assigning it afterwards would leave
+  // it behind when this process is terminated in between.
+  SIZE_T attributes_size = 0;
+  InitializeProcThreadAttributeList(nullptr, 1, 0, &attributes_size);
+  std::vector<std::byte> attributes_storage(attributes_size);
+  const auto attributes =
+      reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributes_storage.data());
+  if (!InitializeProcThreadAttributeList(attributes, 1, 0, &attributes_size)) {
+    return Error(ErrorCode::LaunchError,
+                 "cannot prepare the attributes of a child process: Windows error " +
+                     std::to_string(GetLastError()));
+  }
+  HANDLE job_handle = job_.get();
+  STARTUPINFOEXW startup{};
+  startup.StartupInfo.cb = sizeof(startup);
+  startup.lpAttributeList = attributes;
   PROCESS_INFORMATION process{};
-  const BOOL created = CreateProcessW(
-      executable.value().c_str(), command_line.data(), nullptr, nullptr, FALSE,
-      CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process);
+  const BOOL created =
+      UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                                &job_handle, sizeof(job_handle), nullptr, nullptr) &&
+      CreateProcessW(executable.value().c_str(), command_line.data(), nullptr,
+                     nullptr, FALSE, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                     nullptr, nullptr, &startup.StartupInfo, &process);
+  const DWORD create_error = created ? ERROR_SUCCESS : GetLastError();
+  DeleteProcThreadAttributeList(attributes);
   if (!created) {
-    const DWORD error = GetLastError();
     return Error(ErrorCode::LaunchError,
                  "CreateProcessW failed with Windows error " +
-                     std::to_string(error));
+                     std::to_string(create_error));
   }
 
   CloseHandle(process.hThread);

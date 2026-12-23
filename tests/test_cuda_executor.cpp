@@ -89,6 +89,19 @@ TEST(cuda_vector_transform_matches_cpu_for_a_large_offset) {
   EXPECT_EQ(res.integrity_hex, wr.checksum_hex);
 }
 
+TEST(cuda_cancelled_task_does_not_reach_the_device) {
+  auto devs = enumerate_cuda_devices();
+  if (devs.empty()) return;
+  const int64_t before = cuda_outstanding_allocations();
+  auto token = std::make_shared<CancellationToken>();
+  token->request();
+  auto res =
+      cuda_run_vector_transform(devs[0].device_ids[0], vt_task(200000), token);
+  EXPECT_FALSE(res.success);
+  EXPECT_STR_CONTAINS(res.error_message, "cancelled");
+  EXPECT_EQ(cuda_outstanding_allocations(), before);
+}
+
 TEST(cuda_deterministic_output) {
   auto devs = enumerate_cuda_devices();
   if (devs.empty()) return;

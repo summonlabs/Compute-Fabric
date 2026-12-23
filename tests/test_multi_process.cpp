@@ -4,6 +4,12 @@
 #include <cstdlib>
 #include <thread>
 
+#if defined(_WIN32)
+#include <windows.h>
+
+#include <tlhelp32.h>
+#endif
+
 #include "compute_fabric/launcher/launcher.h"
 #include "compute_fabric/net/client.h"
 
@@ -111,3 +117,49 @@ TEST(multi_process_shutdown_leaves_no_orphans) {
     EXPECT_FALSE(n.running);
   }
 }
+
+#if defined(_WIN32)
+TEST(multi_process_children_end_with_a_terminated_launcher) {
+  // The launching process gets no chance to shut its children down.
+  std::string command = "\"" + cli_path() + "\" fabric local --nodes 1 --store-dir " +
+                        store_dir();
+  STARTUPINFOA startup{};
+  startup.cb = sizeof(startup);
+  PROCESS_INFORMATION launcher{};
+  EXPECT_TRUE(CreateProcessA(nullptr, command.data(), nullptr, nullptr, FALSE,
+                             CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP, nullptr,
+                             nullptr, &startup, &launcher));
+  if (launcher.hProcess == nullptr) return;
+
+  std::vector<HANDLE> children;
+  const auto deadline = now_millis() + 20000;
+  while (children.size() < 2 && now_millis() < deadline &&
+         WaitForSingleObject(launcher.hProcess, 0) == WAIT_TIMEOUT) {
+    for (HANDLE h : children) CloseHandle(h);
+    children.clear();
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    for (BOOL more = Process32FirstW(snapshot, &entry); more;
+         more = Process32NextW(snapshot, &entry)) {
+      if (entry.th32ParentProcessID != launcher.dwProcessId ||
+          _wcsicmp(entry.szExeFile, L"compute-fabric.exe") != 0) {
+        continue;
+      }
+      HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, entry.th32ProcessID);
+      if (h != nullptr) children.push_back(h);
+    }
+    CloseHandle(snapshot);
+  }
+  EXPECT_EQ(children.size(), 2ull);  // coordinator + node
+  TerminateProcess(launcher.hProcess, 1);
+  for (HANDLE h : children) {
+    const bool ended = WaitForSingleObject(h, 5000) == WAIT_OBJECT_0;
+    EXPECT_TRUE(ended);
+    if (!ended) TerminateProcess(h, 1);
+    CloseHandle(h);
+  }
+  CloseHandle(launcher.hThread);
+  CloseHandle(launcher.hProcess);
+}
+#endif

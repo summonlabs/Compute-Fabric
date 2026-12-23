@@ -216,6 +216,17 @@ CudaRunResult cuda_run_vector_transform(
     h_x[i] = wmix_u32(static_cast<uint32_t>(i) + seed);
   }
 
+  // A kernel cannot be taken back once it is submitted.
+  if (token && token->is_cancelled()) {
+    cuda_free_checked(d_x);
+    cuda_free_checked(d_y);
+    cuda_free_checked(d_partial);
+    r.success = false;
+    r.cancelled = true;
+    r.error_message = "cancelled";
+    return r;
+  }
+
   cudaStream_t stream = nullptr;
   if (cudaStreamCreate(&stream) != cudaSuccess) {
     r.success = false;
@@ -455,7 +466,8 @@ void CudaExecutorBackend::run_one(std::shared_ptr<AttemptWork> work) {
     } else {
       out.success = false;
       out.state = AttemptState::Failed;
-      out.failure_kind = FailureKind::CudaError;
+      out.failure_kind =
+          r.cancelled ? FailureKind::Cancelled : FailureKind::CudaError;
       out.failure_reason = r.error_message;
       failed_.fetch_add(1);
     }

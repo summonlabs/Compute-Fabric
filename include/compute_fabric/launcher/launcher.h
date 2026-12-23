@@ -104,6 +104,9 @@ class LocalFabric {
 
   uint16_t node_port_ = 0;
   uint16_t client_port_ = 0;
+  // Windows job object that holds every child. The system closes it when this
+  // process ends in any way, which ends the children too.
+  std::shared_ptr<void> job_;
   ChildProcess coordinator_;
   std::vector<ChildProcess> nodes_;
   std::vector<std::string> node_labels_;

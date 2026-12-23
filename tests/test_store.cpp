@@ -1,11 +1,18 @@
 #include "framework.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <memory>
 #include <string>
+#include <thread>
 
 #if defined(_WIN32)
+#include <windows.h>
+
+#include <sddl.h>
+
 #include <direct.h>
 #else
 #include <sys/stat.h>
@@ -188,3 +195,81 @@ TEST(store_missing_dir_created) {
   EXPECT_TRUE(loaded.ok());
   rmrf(base);
 }
+
+TEST(store_refuses_a_state_that_it_could_not_load) {
+  std::string dir = temp_dir("bounds");
+  auto store = Store::open(dir, true);
+  EXPECT_TRUE(store.ok());
+  auto good = make_state();
+  EXPECT_OK(store.value()->save(good));
+  auto big = good;
+  for (uint64_t i = 0; i <= Store::kMaxRecords; ++i) {
+    big.retry_counts.emplace_hint(big.retry_counts.end(), Id128(1, i), 1u);
+  }
+  EXPECT_TRUE(store.value()->save(big).failed());
+  // The last good state is still there.
+  auto loaded = store.value()->load();
+  EXPECT_TRUE(loaded.ok());
+  if (loaded.ok()) EXPECT_EQ(loaded.value().epoch, good.epoch);
+  rmrf(dir);
+}
+
+#if defined(_WIN32)
+namespace {
+bool set_access(const std::string& path, const char* sddl) {
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorA(
+          sddl, SDDL_REVISION_1, &descriptor, nullptr)) {
+    return false;
+  }
+  const BOOL ok =
+      SetFileSecurityA(path.c_str(), DACL_SECURITY_INFORMATION, descriptor);
+  LocalFree(descriptor);
+  return ok != FALSE;
+}
+}  // namespace
+
+TEST(store_file_that_cannot_be_read_is_not_replaced) {
+  std::string dir = temp_dir("unreadable");
+  const std::string path = dir + "/coordinator.store";
+  {
+    auto store = Store::open(dir, true);
+    EXPECT_TRUE(store.ok());
+    EXPECT_OK(store.value()->save(make_state()));
+  }
+  // The access rights of the file deny reading but allow a replacement.
+  EXPECT_TRUE(set_access(path, "D:P(D;;0x1;;;WD)(A;;FA;;;WD)"));
+  {
+    auto store = Store::open(dir, true);
+    if (store.ok()) EXPECT_TRUE(store.value()->load().failed());
+  }
+  EXPECT_TRUE(set_access(path, "D:P(A;;FA;;;WD)"));
+  auto store = Store::open(dir, true);
+  EXPECT_TRUE(store.ok());
+  auto loaded = store.value()->load();
+  EXPECT_TRUE(loaded.ok());
+  EXPECT_EQ(loaded.value().epoch, 3ull);
+  EXPECT_EQ(loaded.value().tasks.size(), 1ull);
+  rmrf(dir);
+}
+
+TEST(store_save_waits_for_a_reader) {
+  std::string dir = temp_dir("reader");
+  auto store = Store::open(dir, true);
+  EXPECT_TRUE(store.ok());
+  auto st = make_state();
+  EXPECT_OK(store.value()->save(st));
+  auto reader = std::make_unique<std::ifstream>(dir + "/coordinator.store",
+                                                std::ios::binary);
+  EXPECT_TRUE(reader->good());
+  std::thread closer([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    reader.reset();
+  });
+  st.epoch = 8;
+  EXPECT_OK(store.value()->save(st));
+  closer.join();
+  EXPECT_EQ(store.value()->load().value().epoch, 8ull);
+  rmrf(dir);
+}
+#endif

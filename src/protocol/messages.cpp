@@ -6,6 +6,8 @@ namespace {
 
 constexpr uint32_t kMaxStr = 1u << 20;
 constexpr uint32_t kMaxList = 1u << 16;
+// A coordinator can hold more tasks than kMaxList; the frame bounds the list.
+constexpr uint32_t kMaxTaskList = 1u << 20;
 
 }  // namespace
 
@@ -351,7 +353,7 @@ void serialize(BinaryWriter& w, const TaskListResponse& m) {
 Result<TaskListResponse> deserialize_task_list_response(BinaryReader& r) {
   TaskListResponse m;
   uint32_t n = 0;
-  if (!r.read_u32(n) || n > kMaxList) return r.fail("list resp count");
+  if (!r.read_u32(n) || n > kMaxTaskList) return r.fail("list resp count");
   for (uint32_t i = 0; i < n; ++i) {
     auto e = deserialize_task_list_entry(r);
     if (e.failed()) return e.error();
@@ -401,7 +403,7 @@ Result<WorkloadInspectResponse> deserialize_workload_inspect_response(BinaryRead
   if (!r.read_id(m.workload_id)) return r.fail("workload id");
   if (!r.read_string(m.name, kMaxStr)) return r.fail("workload name");
   uint32_t n = 0;
-  if (!r.read_u32(n) || n > kMaxList) return r.fail("workload tasks");
+  if (!r.read_u32(n) || n > kMaxTaskList) return r.fail("workload tasks");
   for (uint32_t i = 0; i < n; ++i) {
     auto e = deserialize_task_list_entry(r);
     if (e.failed()) return e.error();

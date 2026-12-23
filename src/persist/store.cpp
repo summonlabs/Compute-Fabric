@@ -3,8 +3,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <system_error>
 
 #if defined(_WIN32)
 #include <io.h>
@@ -16,6 +18,7 @@
 #endif
 
 #include "compute_fabric/core/digest.h"
+#include "compute_fabric/core/time_util.h"
 #include "compute_fabric/protocol/serialize.h"
 
 namespace cf {
@@ -23,11 +26,6 @@ namespace cf {
 namespace {
 
 constexpr uint32_t kStoreMagic = 0x43464653u;  // "CFFS"
-
-bool file_exists(const std::string& path) {
-  std::ifstream f(path, std::ios::binary);
-  return f.good();
-}
 
 bool read_file(const std::string& path, std::vector<uint8_t>& data) {
   std::ifstream f(path, std::ios::binary | std::ios::ate);
@@ -42,8 +40,35 @@ bool read_file(const std::string& path, std::vector<uint8_t>& data) {
   return f.good() || f.eof();
 }
 
+#if defined(_WIN32)
+// Another program that reads the file (a scanner, a backup, an editor) keeps it
+// from being replaced for a moment.
+bool replace_file(const std::string& from, const std::string& to,
+                  int64_t wait_ms) {
+  const int64_t deadline = now_millis() + wait_ms;
+  for (;;) {
+    if (MoveFileExA(from.c_str(), to.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+      return true;
+    }
+    const DWORD error = GetLastError();
+    const bool in_use = error == ERROR_ACCESS_DENIED ||
+                        error == ERROR_SHARING_VIOLATION ||
+                        error == ERROR_LOCK_VIOLATION;
+    if (!in_use || now_millis() >= deadline) return false;
+    const DWORD attributes = GetFileAttributesA(to.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES &&
+        (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY))) {
+      return false;
+    }
+    Sleep(10);
+  }
+}
+#endif
+
 bool write_file_atomic(const std::string& path,
-                       const std::vector<uint8_t>& data) {
+                       const std::vector<uint8_t>& data,
+                       int64_t replace_wait_ms) {
   std::string tmp = path + ".tmp";
   {
     std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
@@ -54,11 +79,9 @@ bool write_file_atomic(const std::string& path,
     if (!f) return false;
   }
 #if defined(_WIN32)
-  if (!MoveFileExA(tmp.c_str(), path.c_str(),
-                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-    return false;
-  }
+  if (!replace_file(tmp, path, replace_wait_ms)) return false;
 #else
+  (void)replace_wait_ms;
   if (std::rename(tmp.c_str(), path.c_str()) != 0) return false;
 #endif
   return true;
@@ -117,7 +140,15 @@ Result<std::unique_ptr<Store>> Store::open(const std::string& store_dir,
   auto store = std::unique_ptr<Store>(new Store(file));
   auto r = store->ensure_dir();
   if (r.failed()) return r.error();
-  if (!file_exists(file)) {
+  // Only a file that is not there is created. One that exists but cannot be
+  // read now is reported by load(); it must not be replaced by an empty store.
+  std::error_code status_error;
+  const bool present = std::filesystem::exists(file, status_error);
+  if (status_error) {
+    return Error(ErrorCode::IoError, "cannot access store file: " + file +
+                                         ": " + status_error.message());
+  }
+  if (!present) {
     if (!create_if_missing) {
       return Error(ErrorCode::IoError, "store does not exist: " + file);
     }
@@ -165,7 +196,7 @@ Result<DurableState> Store::load() {
 
   proto::BinaryReader br(bytes.data() + r.pos(), body_size);
   uint32_t record_count = 0;
-  if (!br.read_u32(record_count) || record_count > (1u << 20)) {
+  if (!br.read_u32(record_count) || record_count > kMaxRecords) {
     return Error(ErrorCode::CorruptionDetected, "store record count invalid");
   }
   DurableState state;
@@ -258,7 +289,7 @@ Result<DurableState> Store::load() {
   return state;
 }
 
-Result<void> Store::save(const DurableState& state) {
+Result<void> Store::save(const DurableState& state, int64_t replace_wait_ms) {
   proto::BinaryWriter body;
   std::vector<uint8_t> payload;
   {
@@ -276,6 +307,10 @@ Result<void> Store::save(const DurableState& state) {
     }
     record_count += static_cast<uint32_t>(state.retry_counts.size());
     record_count += static_cast<uint32_t>(state.placements.size());
+    if (record_count > kMaxRecords) {
+      return Error(ErrorCode::PersistenceError,
+                   "store record limit reached: " + path_);
+    }
     w.put_u32(record_count);
 
     // Epoch
@@ -365,7 +400,12 @@ Result<void> Store::save(const DurableState& state) {
     file_bytes = w.take_bytes();
   }
 
-  if (!write_file_atomic(path_, file_bytes)) {
+  if (file_bytes.size() > kMaxFileSize) {
+    return Error(ErrorCode::PersistenceError,
+                 "store size limit reached: " + path_);
+  }
+
+  if (!write_file_atomic(path_, file_bytes, replace_wait_ms)) {
     return Error(ErrorCode::IoError, "failed to write store file: " + path_);
   }
   return {};

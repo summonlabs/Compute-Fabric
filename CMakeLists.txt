@@ -73,6 +73,14 @@ function(cf_enable_warnings target)
 # CUDA
 # ---------------------------------------------------------------------------
 if(COMPUTE_FABRIC_ENABLE_CUDA)
+  # The compiler comes first: the toolkit search then follows it. The other way
+  # round, a machine with two toolkits compiles with the headers of one and
+  # links the runtime of the other. Enabling the language also defines the
+  # architectures, so the default has to be set before.
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
+    set(CMAKE_CUDA_ARCHITECTURES "120")
+  endif()
+  enable_language(CUDA)
   find_package(CUDAToolkit QUIET)
   if(CUDAToolkit_FOUND)
     message(STATUS "CUDA toolkit found: ${CUDAToolkit_VERSION}")
@@ -84,14 +92,10 @@ if(COMPUTE_FABRIC_ENABLE_CUDA)
 endif()
 
 if(COMPUTE_FABRIC_ENABLE_CUDA)
-  enable_language(CUDA)
   set(CMAKE_CUDA_STANDARD 20)
   set(CMAKE_CUDA_STANDARD_REQUIRED ON)
   if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS "12.8")
     message(FATAL_ERROR "Compute Fabric requires CUDA >= 12.8 for Blackwell (sm_120) support.")
-  endif()
-  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-    set(CMAKE_CUDA_ARCHITECTURES "120")
   endif()
   message(STATUS "CUDA architectures: ${CMAKE_CUDA_ARCHITECTURES}")
 endif()
@@ -172,6 +176,9 @@ endif()
 # ---------------------------------------------------------------------------
 if(COMPUTE_FABRIC_BUILD_CLI)
   add_executable(compute-fabric src/main.cpp)
+  if(MSVC)
+    target_sources(compute-fabric PRIVATE src/cli/compute-fabric.manifest)
+  endif()
   target_link_libraries(compute-fabric PRIVATE compute_fabric)
   if(COMPUTE_FABRIC_ENABLE_CUDA)
     target_link_libraries(compute-fabric PRIVATE compute_fabric_cuda)
@@ -215,6 +222,13 @@ if(COMPUTE_FABRIC_BUILD_TESTS)
       CF_CLI_PATH="$<TARGET_FILE:compute-fabric>")
   endif()
   add_test(NAME compute_fabric_tests COMMAND compute_fabric_tests)
+  if(TARGET compute-fabric)
+    # The store directory reaches the coordinator as a path outside ASCII.
+    add_test(NAME cli_utf8_store_dir
+             COMMAND compute-fabric fabric local --nodes 1
+                     --store-dir "${CMAKE_CURRENT_BINARY_DIR}/störe-保存")
+    set_tests_properties(cli_utf8_store_dir PROPERTIES TIMEOUT 90)
+  endif()
   cf_enable_warnings(compute_fabric_tests)
 endif()
 

@@ -11,7 +11,7 @@ Telemetry::~Telemetry() {
   if (file_.is_open()) file_.flush();
 }
 
-void Telemetry::configure(const std::string& json_path, bool human) {
+bool Telemetry::configure(const std::string& json_path, bool human) {
   std::lock_guard<std::mutex> lk(mu_);
   json_path_ = json_path;
   human_ = human;
@@ -19,6 +19,7 @@ void Telemetry::configure(const std::string& json_path, bool human) {
     file_.open(json_path_, std::ios::out | std::ios::app);
   }
   configured_ = true;
+  return json_path_.empty() || file_.is_open();
 }
 
 void Telemetry::event(const std::string& name, const Json& fields,

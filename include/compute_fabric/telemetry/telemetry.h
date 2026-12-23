@@ -20,7 +20,8 @@ class Telemetry {
   Telemetry& operator=(const Telemetry&) = delete;
 
   // `json_path` empty disables file output. `human` enables stdout lines.
-  void configure(const std::string& json_path, bool human);
+  // Returns false when the file cannot be opened.
+  bool configure(const std::string& json_path, bool human);
   bool enabled() const { return configured_; }
 
   // Emits an event. Fields are merged into an envelope with schema, sequence,

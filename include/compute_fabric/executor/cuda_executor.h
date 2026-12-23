@@ -23,6 +23,7 @@ std::vector<ExecutorCapability> enumerate_cuda_devices();
 // with a message on CUDA error.
 struct CudaRunResult {
   bool success = false;
+  bool cancelled = false;  // the token was requested before the kernel started
   std::vector<uint8_t> output;  // 16-byte deterministic digest
   std::string integrity_hex;
   std::string device_name;

@@ -2,9 +2,13 @@
 #include "compute_fabric/cli/benchmark.h"
 
 #include <atomic>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -39,6 +43,18 @@ struct CliArgs {
   std::vector<std::string> positionals;
 };
 
+// A command line that cannot be carried out as written.
+struct UsageError : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+// A token after an option is its value, unless it is the next option. A
+// leading minus sign can also start a negative number.
+bool is_value(const char* token) {
+  return token[0] != '-' || (token[1] >= '0' && token[1] <= '9') ||
+         token[1] == '.';
+}
+
 CliArgs parse_args(int argc, const char* const* argv) {
   CliArgs a;
   for (int i = 1; i < argc; ++i) {
@@ -50,7 +66,7 @@ CliArgs parse_args(int argc, const char* const* argv) {
       if (eq != std::string::npos) {
         val = key.substr(eq + 1);
         key = key.substr(0, eq);
-      } else if (i + 1 < argc && argv[i + 1][0] != '-') {
+      } else if (i + 1 < argc && is_value(argv[i + 1])) {
         val = argv[++i];  // consume the following token as the value
       } else {
         val = "true";
@@ -71,6 +87,36 @@ std::string flag(const CliArgs& a, const char* name,
 
 bool has_flag(const CliArgs& a, const char* name) {
   return a.flags.count(name) > 0;
+}
+
+// The value of a numeric option. The whole text has to be a number in range.
+template <typename T>
+T number(const CliArgs& a, const char* name, T def,
+         T minimum = std::numeric_limits<T>::lowest(),
+         T maximum = (std::numeric_limits<T>::max)()) {
+  auto it = a.flags.find(name);
+  if (it == a.flags.end()) return def;
+  const std::string& text = it->second;
+  T value{};
+  const char* end = text.data() + text.size();
+  auto parsed = std::from_chars(text.data(), end, value);
+  if (parsed.ec != std::errc{} || parsed.ptr != end ||
+      !(value >= minimum && value <= maximum)) {
+    throw UsageError("--" + std::string(name) + ": invalid value '" + text + "'");
+  }
+  return value;
+}
+
+uint16_t port_number(const CliArgs& a, const char* name) {
+  return number<uint16_t>(a, name, 0);
+}
+
+Id128 id_value(const char* what, const std::string& text) {
+  auto id = Id128::from_hex(text);
+  if (id.failed()) {
+    throw UsageError(std::string(what) + ": invalid id '" + text + "'");
+  }
+  return id.value();
 }
 
 void print_usage(const char* prog) {
@@ -130,8 +176,8 @@ int cmd_capabilities() {
 
 int cmd_coordinator(const CliArgs& a) {
   CoordinatorConfig cfg;
-  cfg.node_port = static_cast<uint16_t>(std::stoi(flag(a, "node-port", "0")));
-  cfg.client_port = static_cast<uint16_t>(std::stoi(flag(a, "client-port", "0")));
+  cfg.node_port = port_number(a, "node-port");
+  cfg.client_port = port_number(a, "client-port");
   cfg.store_dir = flag(a, "store-dir", ".compute_fabric_store");
   if (has_flag(a, "telemetry")) cfg.telemetry_path = flag(a, "telemetry");
   cfg.telemetry_human = has_flag(a, "telemetry-human");
@@ -170,15 +216,14 @@ int cmd_coordinator(const CliArgs& a) {
 
 int cmd_node(const CliArgs& a) {
   NodeConfig cfg;
-  cfg.coordinator_node_port =
-      static_cast<uint16_t>(std::stoi(flag(a, "coordinator-port", "0")));
+  cfg.coordinator_node_port = port_number(a, "coordinator-port");
   cfg.coordinator_host = flag(a, "coordinator-host", "127.0.0.1");
   cfg.label = flag(a, "label", "node");
   cfg.address = flag(a, "address", "127.0.0.1");
-  cfg.cpu_slots = std::stoi(flag(a, "cpu-slots", "2"));
+  cfg.cpu_slots = number<int32_t>(a, "cpu-slots", 2, 1, 4096);
   cfg.enable_cuda = has_flag(a, "cuda");
-  cfg.cuda_device_ordinal = std::stoi(flag(a, "cuda-device", "0"));
-  cfg.cuda_slots = std::stoi(flag(a, "cuda-slots", "2"));
+  cfg.cuda_device_ordinal = number<int32_t>(a, "cuda-device", 0, 0);
+  cfg.cuda_slots = number<int32_t>(a, "cuda-slots", 2, 1, 4096);
   if (has_flag(a, "tag")) {
     std::string tag = flag(a, "tag");
     auto eq = tag.find('=');
@@ -221,44 +266,49 @@ ComputeTask parse_task_from_flags(const CliArgs& a) {
   ComputeTask t;
   auto id_hex = flag(a, "task-id", "");
   if (!id_hex.empty()) {
-    auto r = Id128::from_hex(id_hex);
-    if (r.ok()) t.id = r.value();
+    t.id = id_value("--task-id", id_hex);
   } else {
     t.id = Id128::random();
   }
   auto wl_hex = flag(a, "workload", "");
   if (!wl_hex.empty()) {
-    auto r = Id128::from_hex(wl_hex);
-    if (r.ok()) t.workload = r.value();
+    t.workload = id_value("--workload", wl_hex);
   } else {
     t.workload = Id128::random();
   }
   t.name = flag(a, "name", "task");
   std::string kn = flag(a, "kernel", "hash_integer");
-  if (!parse_kernel_type(kn, t.kernel)) t.kernel = KernelType::HashInteger;
-  t.kernel_param_n = std::stoull(flag(a, "n", "100000"));
-  t.kernel_param_a = std::stoull(flag(a, "a", "31"));
-  t.kernel_param_b = std::stoull(flag(a, "b", "17"));
-  t.seed = std::stoull(flag(a, "seed", "42"));
+  if (!parse_kernel_type(kn, t.kernel)) {
+    throw UsageError("--kernel: unknown kernel '" + kn + "'");
+  }
+  t.kernel_param_n = number<uint64_t>(a, "n", 100000);
+  t.kernel_param_a = number<uint64_t>(a, "a", 31);
+  t.kernel_param_b = number<uint64_t>(a, "b", 17);
+  t.seed = number<uint64_t>(a, "seed", 42);
   std::string ex = flag(a, "executor", "any");
-  if (!parse_executor_type(ex, t.required_executor)) t.required_executor = ExecutorType::Any_;
+  if (!parse_executor_type(ex, t.required_executor)) {
+    throw UsageError("--executor: unknown executor '" + ex + "'");
+  }
   std::string pr = flag(a, "priority", "normal");
-  if (!parse_priority(pr, t.priority)) t.priority = Priority::Normal;
-  t.estimated_duration_seconds = std::stod(flag(a, "duration", "0.05"));
-  t.expected_input_bytes = std::stoull(flag(a, "input-bytes", "0"));
-  t.expected_output_bytes = std::stoull(flag(a, "output-bytes", "0"));
-  t.expected_transfer_gb = std::stod(flag(a, "transfer-gb", "0"));
-  t.expected_recompute_cost_seconds = std::stod(flag(a, "recompute", "0"));
-  t.retry.max_attempts = static_cast<uint32_t>(std::stoul(flag(a, "max-attempts", "1")));
-  t.retry.retry_backoff_ms = std::stoull(flag(a, "retry-backoff-ms", "100"));
+  if (!parse_priority(pr, t.priority)) {
+    throw UsageError("--priority: unknown priority '" + pr + "'");
+  }
+  t.estimated_duration_seconds = number<double>(a, "duration", 0.05, 0.0);
+  t.expected_input_bytes = number<uint64_t>(a, "input-bytes", 0);
+  t.expected_output_bytes = number<uint64_t>(a, "output-bytes", 0);
+  t.expected_transfer_gb = number<double>(a, "transfer-gb", 0.0, 0.0);
+  t.expected_recompute_cost_seconds = number<double>(a, "recompute", 0.0, 0.0);
+  t.retry.max_attempts = number<uint32_t>(a, "max-attempts", 1, 1);
+  t.retry.retry_backoff_ms = number<uint64_t>(a, "retry-backoff-ms", 100, 0,
+                                              7ull * 24 * 3600 * 1000);
   if (has_flag(a, "retry-on-node-loss")) {
     t.retry.retry_on_node_loss = flag(a, "retry-on-node-loss") != "false";
   }
   if (has_flag(a, "min-cc-major")) {
-    t.min_compute_capability_major = std::stoi(flag(a, "min-cc-major"));
+    t.min_compute_capability_major = number<int>(a, "min-cc-major", 0, 0, 255);
   }
   if (has_flag(a, "scratch")) {
-    t.scratch_memory_bytes = std::stoull(flag(a, "scratch"));
+    t.scratch_memory_bytes = number<uint64_t>(a, "scratch", 0);
   }
   if (has_flag(a, "required-tag")) {
     t.required_tags.push_back(flag(a, "required-tag"));
@@ -266,12 +316,12 @@ ComputeTask parse_task_from_flags(const CliArgs& a) {
   if (has_flag(a, "state-id")) {
     cf::StateDependency dep;
     dep.state_id = flag(a, "state-id");
-    dep.size_bytes = std::stoull(flag(a, "state-size", "0"));
-    dep.transfer_estimate_seconds = std::stod(flag(a, "state-transfer", "-1"));
-    dep.recompute_estimate_seconds = std::stod(flag(a, "state-recompute", "-1"));
+    dep.size_bytes = number<uint64_t>(a, "state-size", 0);
+    dep.transfer_estimate_seconds = number<double>(a, "state-transfer", -1.0);
+    dep.recompute_estimate_seconds = number<double>(a, "state-recompute", -1.0);
     if (has_flag(a, "resident-node")) {
-      auto id = Id128::from_hex(flag(a, "resident-node"));
-      if (id.ok()) dep.resident_nodes.push_back(id.value());
+      dep.resident_nodes.push_back(
+          id_value("--resident-node", flag(a, "resident-node")));
     }
     t.state_dependencies.push_back(dep);
   }
@@ -280,7 +330,7 @@ ComputeTask parse_task_from_flags(const CliArgs& a) {
 
 Result<std::unique_ptr<FabricClient>> make_client(const CliArgs& a) {
   std::string host = flag(a, "coordinator-host", "127.0.0.1");
-  uint16_t port = static_cast<uint16_t>(std::stoi(flag(a, "client-port", "0")));
+  uint16_t port = port_number(a, "client-port");
   if (port == 0) {
     return Error(ErrorCode::InvalidArgument, "--client-port required");
   }
@@ -291,12 +341,12 @@ Result<std::unique_ptr<FabricClient>> make_client(const CliArgs& a) {
 }
 
 int cmd_task_submit(const CliArgs& a) {
+  ComputeTask t = parse_task_from_flags(a);
   auto c = make_client(a);
   if (c.failed()) {
     std::fprintf(stderr, "error: %s\n", c.error().to_string().c_str());
     return 2;
   }
-  ComputeTask t = parse_task_from_flags(a);
   auto r = c.value()->submit(t.workload, flag(a, "workload-name", "cli"), t);
   if (r.failed()) {
     std::fprintf(stderr, "error: %s\n", r.error().to_string().c_str());
@@ -355,7 +405,12 @@ int cmd_task_list(const CliArgs& a) {
     std::fprintf(stderr, "error: %s\n", c.error().to_string().c_str());
     return 2;
   }
-  auto r = c.value()->list(flag(a, "state", ""));
+  const std::string state = flag(a, "state", "");
+  TaskState parsed;
+  if (!state.empty() && !parse_task_state(state, parsed)) {
+    throw UsageError("--state: unknown task state '" + state + "'");
+  }
+  auto r = c.value()->list(state);
   if (r.failed()) {
     std::fprintf(stderr, "error: %s\n", r.error().to_string().c_str());
     return 2;
@@ -503,12 +558,12 @@ int cmd_status(const CliArgs& a) {
 }
 
 int cmd_placement(const CliArgs& a) {
+  ComputeTask t = parse_task_from_flags(a);
   auto c = make_client(a);
   if (c.failed()) {
     std::fprintf(stderr, "error: %s\n", c.error().to_string().c_str());
     return 2;
   }
-  ComputeTask t = parse_task_from_flags(a);
   auto r = c.value()->placement_query(t);
   if (r.failed()) {
     std::fprintf(stderr, "error: %s\n", r.error().to_string().c_str());
@@ -539,7 +594,7 @@ int cmd_placement(const CliArgs& a) {
 
 int cmd_fabric_local(const CliArgs& a) {
   install_interrupt_handler(nullptr);
-  int nodes = std::stoi(flag(a, "nodes", "2"));
+  int nodes = number<int>(a, "nodes", 2, 1, 256);
   bool cuda_node = has_flag(a, "cuda-node");
   std::string store_dir = flag(a, "store-dir", ".compute_fabric_store_local");
   std::string policy = flag(a, "policy", "cost_aware");
@@ -701,7 +756,18 @@ void install_interrupt_handler(void (*fn)()) {
   (void)fn;
 }
 
+static int run_command(int argc, const char* const* argv);
+
 int cli_main(int argc, const char* const* argv) {
+  try {
+    return run_command(argc, argv);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "error: %s\n", e.what());
+    return 2;
+  }
+}
+
+static int run_command(int argc, const char* const* argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   setvbuf(stderr, nullptr, _IONBF, 0);
   // Child-owning commands must convert console interruption into orderly
@@ -738,7 +804,9 @@ int cli_main(int argc, const char* const* argv) {
       print_usage(argv[0]);
       return 2;
     }
-    const std::string& sub = args.positionals[1];
+    const std::string sub = args.positionals[1];
+    args.positionals.erase(args.positionals.begin(),
+                           args.positionals.begin() + 2);
     if (sub == "submit") return cmd_task_submit(args);
     if (sub == "inspect") return cmd_task_inspect(args);
     if (sub == "list") return cmd_task_list(args);
@@ -748,6 +816,8 @@ int cli_main(int argc, const char* const* argv) {
   }
   if (cmd == "workload") {
     if (args.positionals.size() >= 2 && args.positionals[1] == "inspect") {
+      args.positionals.erase(args.positionals.begin(),
+                             args.positionals.begin() + 2);
       return cmd_workload_inspect(args);
     }
     print_usage(argv[0]);

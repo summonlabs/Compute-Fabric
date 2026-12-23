@@ -18,8 +18,8 @@ constexpr int64_t kQueuePushTimeoutMs = 5000;
 constexpr uint32_t kMaxFrame = proto::kMaxFramePayload;
 constexpr int64_t kCoreWaitMs = 10;
 constexpr int64_t kSweepIntervalMs = 20;
-constexpr size_t kMaxPlacements = 1000;
-constexpr int64_t kDispatchTimeoutMs = 5000;
+constexpr int64_t kPersistWaitMs = 500;
+constexpr int64_t kPersistRetryMs = 500;
 constexpr int64_t kShutdownDrainTimeoutMs = 2000;
 constexpr size_t kMaxOutboundFrames = 256;
 constexpr size_t kMaxOutboundBytes = 16u << 20;  // 16 MiB per connection
@@ -186,12 +186,27 @@ Result<std::pair<uint16_t, uint16_t>> Coordinator::start() {
     }
   }
   for (const auto& sp : durable_.placements) {
-    last_placements_[sp.task_id] = sp.decision;
+    placement_records_[sp.task_id] = sp;
+    placement_sequence_ = std::max(placement_sequence_, sp.sequence);
+  }
+  for (const auto& [id, task] : durable_.tasks) {
+    if (!is_terminal(graph_.state(id))) register_state_locations(task);
+  }
+
+  if (!telemetry_.configure(config_.telemetry_path, config_.telemetry_human)) {
+    return Error(ErrorCode::IoError,
+                 "cannot open telemetry file: " + config_.telemetry_path);
   }
 
   // Recovery: mark previously-active attempts Lost and requeue eligible work.
   for (const auto& [id, task] : durable_.tasks) {
     TaskState st = graph_.state(id);
+    if (st == TaskState::RetryPending) {
+      // The backoff was only kept in memory. Without a new one the task would
+      // never leave RetryPending.
+      retry_ready_at_ms_[id] =
+          now_millis() + static_cast<int64_t>(task.retry.retry_backoff_ms);
+    }
     if (is_active(st)) {
       auto r = graph_.set_state(id, TaskState::Lost);
       if (r.ok()) {
@@ -220,7 +235,6 @@ Result<std::pair<uint16_t, uint16_t>> Coordinator::start() {
   config_.node_port = node_listener_.port();
   config_.client_port = client_listener_.port();
 
-  telemetry_.configure(config_.telemetry_path, config_.telemetry_human);
   telemetry_.event("coordinator.start",
                    Json::make_object()
                        .set("node_port", static_cast<int64_t>(config_.node_port))
@@ -228,8 +242,14 @@ Result<std::pair<uint16_t, uint16_t>> Coordinator::start() {
                        .set("policy", scheduler_policy_name(config_.policy)),
                    durable_.epoch);
 
-  // Save bumped epoch.
-  persist();
+  // The raised epoch is what makes authority from before the restart stale. If
+  // it cannot be stored, the next start would hand out the same epoch again.
+  auto saved = persist();
+  if (saved.failed()) {
+    node_listener_.close();
+    client_listener_.close();
+    return saved.error();
+  }
 
   {
     std::lock_guard<std::mutex> lk(retired_mu_);
@@ -252,7 +272,7 @@ void Coordinator::run() {
   }
 }
 
-void Coordinator::persist() {
+Result<void> Coordinator::persist() {
   durable_.tasks = graph_to_tasks();
   durable_.task_states = graph_states();
   durable_.attempts.clear();
@@ -274,12 +294,16 @@ void Coordinator::persist() {
   for (const auto& [tid, sp] : placement_records_) {
     durable_.placements.push_back(sp);
   }
-  if (store_) {
-    auto r = store_->save(durable_);
-    if (r.failed()) {
-      Logger::instance().error("persist failed: %s", r.error().message().c_str());
-    }
+  if (!store_) return {};
+  // The core thread waits here, so after a first failure it no longer waits for
+  // the file to become free; the sweep tries again instead.
+  auto r = store_->save(durable_, persist_failed_ ? 0 : kPersistWaitMs);
+  if (r.failed() && !persist_failed_) {
+    Logger::instance().error("persist failed: %s", r.error().message().c_str());
   }
+  persist_failed_ = r.failed();
+  persist_retry_at_ms_ = now_millis() + kPersistRetryMs;
+  return r;
 }
 
 void Coordinator::stop() {
@@ -365,22 +389,39 @@ void Coordinator::accept_node_loop() {
     auto sock = node_listener_.accept(500);
     if (sock.failed()) {
       if (stopping_.load()) return;
+      if (sock.error().code() != ErrorCode::Timeout) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
       continue;
     }
     if (stopping_.load()) {
       sock.value().close();
       return;
     }
-    auto conn = std::make_shared<NodeConn>();
-    conn->channel = std::make_shared<net::Channel>(sock.take());
-    conn->stop.store(false);
-    {
+    std::shared_ptr<NodeConn> conn;
+    try {
+      conn = std::make_shared<NodeConn>();
+      conn->channel = std::make_shared<net::Channel>(sock.take());
+      // The reaper passes through this mutex before it joins, so it always sees
+      // both threads, also when a reader ends before its handle is stored.
       std::lock_guard<std::mutex> lk(conn_list_mu_);
       all_node_conns_.push_back(conn);
+      conn->writer = std::thread([this, conn] { node_writer(conn); });
+      conn->reader = std::thread([this, conn] { node_reader(conn); });
+    } catch (const std::exception& e) {
+      stop_connection(conn);
+      retire_node_connection(conn);
+      refuse_connection("node", e.what());
     }
-    conn->writer = std::thread([this, conn] { node_writer(conn); });
-    conn->reader = std::thread([this, conn] { node_reader(conn); });
   }
+}
+
+void Coordinator::refuse_connection(const std::string& peer_kind,
+                                    const std::string& why) {
+  // No thread or memory for this peer: the others are still served.
+  Logger::instance().error("%s connection refused: %s", peer_kind.c_str(),
+                           why.c_str());
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
 }
 
 void Coordinator::accept_client_loop() {
@@ -389,54 +430,63 @@ void Coordinator::accept_client_loop() {
     auto sock = client_listener_.accept(500);
     if (sock.failed()) {
       if (stopping_.load()) return;
+      if (sock.error().code() != ErrorCode::Timeout) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
       continue;
     }
     if (stopping_.load()) {
       sock.value().close();
       return;
     }
-    auto conn = std::make_shared<ClientConn>();
-    conn->id = Id128::random();
-    conn->channel = std::make_shared<net::Channel>(sock.take());
-    conn->stop.store(false);
-    {
-      std::lock_guard<std::mutex> lk(conn_list_mu_);
+    std::shared_ptr<ClientConn> conn;
+    try {
+      conn = std::make_shared<ClientConn>();
+      conn->id = Id128::random();
+      conn->channel = std::make_shared<net::Channel>(sock.take());
+      std::lock_guard<std::mutex> lk(conn_list_mu_);  // see accept_node_loop()
       all_client_conns_.push_back(conn);
-    }
-    conn->writer = std::thread([this, conn] { client_writer(conn); });
-    conn->reader = std::thread([this, conn] {
-      // handshake
-      auto h = conn->channel->recv_frame(5000, kMaxFrame);
-      if (h.failed()) {
-        stop_connection(conn);
-        retire_client_connection(conn);
-        return;
-      }
-      proto::BinaryReader r(h.value().payload);
-      auto hello = proto::deserialize_hello(r);
-      if (h.value().header.message_type != proto::kHello || hello.failed() ||
-          hello.value().role != "client" ||
-          hello.value().protocol_version != proto::kProtocolVersion) {
-        stop_connection(conn);
-        retire_client_connection(conn);
-        return;
-      }
-      CoreCommand connected;
-      connected.kind = CoreCommand::Kind::ClientConnected;
-      connected.client_id = conn->id;
-      connected.client_conn = conn;
-      {
-        std::lock_guard<std::mutex> lk(core_mu_);
-        if (stopping_.load()) {
+      conn->writer = std::thread([this, conn] { client_writer(conn); });
+      conn->reader = std::thread([this, conn] {
+        // handshake
+        auto h = conn->channel->recv_frame(5000, kMaxFrame);
+        if (h.failed()) {
           stop_connection(conn);
           retire_client_connection(conn);
           return;
         }
-        core_queue_.push_back(std::move(connected));
-      }
-      core_cv_.notify_all();
-      client_reader(conn);
-    });
+        proto::BinaryReader r(h.value().payload);
+        auto hello = proto::deserialize_hello(r);
+        if (h.value().header.message_type != proto::kHello || hello.failed() ||
+            hello.value().role != "client" ||
+            hello.value().protocol_version != proto::kProtocolVersion) {
+          stop_connection(conn);
+          retire_client_connection(conn);
+          return;
+        }
+        CoreCommand connected;
+        connected.kind = CoreCommand::Kind::ClientConnected;
+        connected.client_id = conn->id;
+        connected.client_conn = conn;
+        bool stopping = false;
+        {
+          std::lock_guard<std::mutex> core_lock(core_mu_);
+          stopping = stopping_.load();
+          if (!stopping) core_queue_.push_back(std::move(connected));
+        }
+        if (stopping) {
+          stop_connection(conn);
+          retire_client_connection(conn);
+          return;
+        }
+        core_cv_.notify_all();
+        client_reader(conn);
+      });
+    } catch (const std::exception& e) {
+      stop_connection(conn);
+      retire_client_connection(conn);
+      refuse_connection("client", e.what());
+    }
   }
 }
 
@@ -482,7 +532,10 @@ void Coordinator::connection_reaper_loop() {
     }
 
     // This dedicated thread is distinct from every connection reader/writer,
-    // so it is the sole join owner and can never self-join.
+    // so it is the sole join owner and can never self-join. A connection can
+    // retire while its acceptor still stores the thread handles, which it does
+    // under conn_list_mu_.
+    { std::lock_guard<std::mutex> lk(conn_list_mu_); }
     if (node_conn) {
       stop_connection(node_conn);
       if (node_conn->reader.joinable()) node_conn->reader.join();
@@ -814,6 +867,7 @@ void Coordinator::client_reader(std::shared_ptr<ClientConn> conn) {
 // ---------------------------------------------------------------------------
 void Coordinator::core_loop() {
   int64_t last_sweep = now_millis();
+  processed_until_ms_ = last_sweep;
   for (;;) {
     CoreCommand cmd;
     bool has_cmd = false;
@@ -836,6 +890,11 @@ void Coordinator::core_loop() {
       process(cmd);
     }
     int64_t now = now_millis();
+    {
+      std::lock_guard<std::mutex> lk(core_mu_);
+      processed_until_ms_ =
+          core_queue_.empty() ? now : core_queue_.front().received_ms;
+    }
     if (now - last_sweep >= kSweepIntervalMs) {
       last_sweep = now;
       sweep();
@@ -916,9 +975,22 @@ void Coordinator::respond_client(const CoreCommand& cmd,
   if (!cmd.client_conn) return;
   auto it = client_conns_.find(cmd.client_conn->id);
   if (it == client_conns_.end() || it->second != cmd.client_conn) return;
+  if (payload.size() > proto::kMaxFramePayload) {
+    respond_error(cmd, "response exceeds the frame limit");
+    return;
+  }
   auto frame = proto::make_frame(message_type, proto::SenderKind::Coordinator,
                                  Id128::zero(), cmd.request_id, payload);
   queue_outbound(cmd.client_conn, std::move(frame));
+}
+
+void Coordinator::respond_error(const CoreCommand& cmd,
+                                const std::string& error) {
+  proto::ErrorResponse resp;
+  resp.error = error;
+  proto::BinaryWriter w;
+  proto::serialize(w, resp);
+  respond_client(cmd, proto::kErrorResponse, w.bytes());
 }
 
 void Coordinator::send_to_node(const NodeId& node_id, uint16_t message_type,
@@ -987,6 +1059,16 @@ void Coordinator::handle_node_register(const CoreCommand& cmd) {
   if (old != node_conns_.end() && old->second != conn) {
     stop_connection(old->second);
   }
+  const bool draining = existing != nodes_.end() &&
+                        existing->second.health == NodeHealth::Draining;
+  if (existing != nodes_.end() &&
+      existing->second.health != NodeHealth::Offline) {
+    // The former session is over before its loss was noticed. Nothing would
+    // report for its attempts any more.
+    reservations_.release_all_for_node(reg.node_id);
+    requeue_attempts_of(reg.node_id);
+    persist();
+  }
 
   NodeRecord rec;
   rec.id = reg.node_id;
@@ -994,9 +1076,9 @@ void Coordinator::handle_node_register(const CoreCommand& cmd) {
   rec.epoch = durable_.epoch;
   rec.session_epoch =
       (existing != nodes_.end()) ? existing->second.session_epoch + 1 : 1;
-  rec.health = NodeHealth::Online;
+  rec.health = draining ? NodeHealth::Draining : NodeHealth::Online;
   rec.capacity = reg.capacity;
-  rec.last_heartbeat_ms = now_millis();
+  rec.last_heartbeat_ms = cmd.received_ms;
   rec.register_ms = now_millis();
   rec.connected = true;
 
@@ -1037,8 +1119,11 @@ void Coordinator::handle_node_heartbeat(const CoreCommand& cmd) {
     ack.accepted = false;
     ack.error = "stale coordinator epoch; re-register";
   } else {
-    it->second.last_heartbeat_ms = now_millis();
-    it->second.health = NodeHealth::Online;
+    // A heartbeat proves that the node is alive. It does not end a drain.
+    it->second.last_heartbeat_ms = cmd.received_ms;
+    if (it->second.health != NodeHealth::Draining) {
+      it->second.health = NodeHealth::Online;
+    }
     ack.accepted = true;
   }
   proto::BinaryWriter w;
@@ -1064,6 +1149,10 @@ void Coordinator::handle_node_disconnect(const NodeId& node_id,
   if (it == nodes_.end()) return;
   if (it->second.health == NodeHealth::Offline) return;
   it->second.connected = false;
+  // Not a placement candidate while it is unclear whether it is lost.
+  if (it->second.health == NodeHealth::Online) {
+    it->second.health = NodeHealth::Suspect;
+  }
   // Grace period before declaring offline (heartbeat timeout).
   it->second.last_heartbeat_ms = now_millis() - config_.heartbeat_timeout_ms + 100;
   telemetry_node("node.disconnect", node_id, Json::make_object());
@@ -1100,7 +1189,7 @@ void Coordinator::schedule_ready_tasks() {
     if (graph_.state(task_id) != TaskState::Ready) continue;
 
     // Deadline check.
-    if (task->has_deadline && now_millis() >= task->deadline_epoch_ms) {
+    if (task->has_deadline && unix_millis() >= task->deadline_epoch_ms) {
       graph_.set_state(task_id, TaskState::Expired);
       telemetry_task("task.expire", task_id, Json::make_object());
       persist();
@@ -1108,16 +1197,21 @@ void Coordinator::schedule_ready_tasks() {
     }
 
     auto decision = scheduler_.place(*task, nodes_, reservations_, state_locality_);
-    last_placements_[task_id] = decision;
     placement_records_[task_id] = StoredPlacement{task_id, ++placement_sequence_, decision};
 
     if (!decision.feasible || !decision.chosen_node) {
-      // Emit placement telemetry with exclusions.
-      Json j = Json::make_object()
-                   .set("feasible", false)
-                   .set("reason", decision.reason)
-                   .set("excluded_count", static_cast<int64_t>(decision.excluded.size()));
-      telemetry_task("placement.decision", task_id, j);
+      // Emit placement telemetry with exclusions, once per reason: a waiting
+      // task is placed again on every sweep.
+      const std::string wait =
+          decision.reason + ":" + std::to_string(decision.excluded.size());
+      if (reported_wait_[task_id] != wait) {
+        reported_wait_[task_id] = wait;
+        Json j = Json::make_object()
+                     .set("feasible", false)
+                     .set("reason", decision.reason)
+                     .set("excluded_count", static_cast<int64_t>(decision.excluded.size()));
+        telemetry_task("placement.decision", task_id, j);
+      }
       continue;
     }
 
@@ -1133,12 +1227,17 @@ void Coordinator::schedule_ready_tasks() {
     auto rr = reservations_.try_reserve(nit->second, durable_.epoch, task_id,
                                         executor, slots, task->scratch_memory_bytes);
     if (!rr.reservation) {
-      Json j = Json::make_object().set("feasible", false)
-                                 .set("reason", "reservation failed")
-                                 .set("node", node_id.to_hex());
-      telemetry_task("placement.decision", task_id, j);
+      const std::string wait = "reservation failed:" + node_id.to_hex();
+      if (reported_wait_[task_id] != wait) {
+        reported_wait_[task_id] = wait;
+        Json j = Json::make_object().set("feasible", false)
+                                   .set("reason", "reservation failed")
+                                   .set("node", node_id.to_hex());
+        telemetry_task("placement.decision", task_id, j);
+      }
       continue;
     }
+    reported_wait_.erase(task_id);
     Reservation resv = rr.reservation.value();
 
     auto t1 = graph_.set_state(task_id, TaskState::Planning);
@@ -1333,7 +1432,7 @@ void Coordinator::handle_attempt_complete(const CoreCommand& cmd) {
     reason = "task lifecycle invalid for completion";
   }
 
-  if (cancel_requested_[active->task_id]) {
+  if (cancel_requested(active->task_id)) {
     valid = false;
     reason = "task cancelled";
   }
@@ -1344,13 +1443,13 @@ void Coordinator::handle_attempt_complete(const CoreCommand& cmd) {
     ack.accepted = false;
     ack.error = reason;
     if (reason == "task cancelled") {
-      // Treat as cancelled/preempted.
       active->state = AttemptState::Cancelled;
       active->failure_kind = FailureKind::Cancelled;
       active->failure_reason = "cancelled";
       active->completed_at_ms = now_millis();
-      graph_.set_state(active->task_id, TaskState::Preempted);
+      graph_.set_state(active->task_id, TaskState::Cancelled);
       release_task_reservation(active->task_id);
+      cancel_requested_.erase(active->task_id);
       telemetry_task("task.cancel", active->task_id, Json::make_object());
       persist();
     } else {
@@ -1474,7 +1573,13 @@ void Coordinator::handle_attempt_failed(const CoreCommand& cmd) {
                     task->retry.retry_on_executor_failure);
 
   release_task_reservation(active->task_id);
-  if (current != TaskState::Succeeded) {
+  if (cancel_requested(active->task_id)) {
+    // The client asked for the end of the task, so a failure that arrives
+    // instead of a cancellation report must not start another attempt.
+    graph_.set_state(active->task_id, TaskState::Cancelled);
+    cancel_requested_.erase(active->task_id);
+    telemetry_task("task.cancel", active->task_id, Json::make_object());
+  } else if (current != TaskState::Succeeded) {
     // A node that rejects a dispatch reports the failure without a start, so
     // the task is still Dispatching, which cannot move to RetryPending or
     // Failed directly. Left there, the dispatch timeout would requeue it
@@ -1531,7 +1636,10 @@ void Coordinator::handle_attempt_cancelled(const CoreCommand& cmd) {
   active->failure_reason = ca.reason;
   active->completed_at_ms = now_millis();
   release_task_reservation(active->task_id);
-  graph_.set_state(active->task_id, TaskState::Preempted);
+  graph_.set_state(active->task_id, cancel_requested(active->task_id)
+                                        ? TaskState::Cancelled
+                                        : TaskState::Preempted);
+  cancel_requested_.erase(active->task_id);
   telemetry_task("task.cancel", active->task_id, Json::make_object());
   persist();
 }
@@ -1578,6 +1686,12 @@ void Coordinator::handle_task_submit(const CoreCommand& cmd) {
   } else if (submit.task.id.is_zero()) {
     resp.accepted = false;
     resp.error = "task id must be nonzero";
+  } else if ((submit.task.required_executor == ExecutorType::Cuda
+                  ? submit.task.required_gpu_slots
+                  : submit.task.required_cpu_slots) == 0) {
+    // Nothing can be reserved for it, so it would wait forever.
+    resp.accepted = false;
+    resp.error = "task needs at least one executor slot";
   } else {
     // Dependency validation.
     bool missing = false;
@@ -1595,39 +1709,37 @@ void Coordinator::handle_task_submit(const CoreCommand& cmd) {
         resp.error = r.error().message();
       } else {
         // Workload record.
-        if (!durable_.workloads.count(submit.workload_id)) {
+        const bool new_workload = !durable_.workloads.count(submit.workload_id);
+        if (new_workload) {
           Workload wl;
           wl.id = submit.workload_id;
           wl.name = submit.workload_name;
           durable_.workloads[wl.id] = wl;
         }
-        // State locality registration.
-        for (const auto& dep : submit.task.state_dependencies) {
-          StateLocation loc;
-          loc.state_id = dep.state_id;
-          loc.generation = dep.generation;
-          loc.size_bytes = dep.size_bytes;
-          loc.resident_nodes = dep.resident_nodes;
-          loc.locality_quality = dep.locality_quality;
-          loc.transfer_estimate_seconds = dep.transfer_estimate_seconds;
-          loc.recompute_estimate_seconds = dep.recompute_estimate_seconds;
-          state_locality_.upsert(loc);
-        }
-
         TaskState initial = submit.task.dependencies.empty()
                                 ? TaskState::Ready
                                 : TaskState::Blocked;
         graph_.set_state(submit.task.id, initial);
         ready_at_ms_[submit.task.id] = now_millis();
-        resp.accepted = true;
-        telemetry_task("task.submit", submit.task.id,
-                       Json::make_object()
-                           .set("workload", submit.workload_id.to_hex())
-                           .set("state", task_state_name(initial)));
-        if (initial == TaskState::Ready) {
-          telemetry_task("task.ready", submit.task.id, Json::make_object());
+        auto saved = persist();
+        if (saved.failed()) {
+          // An accepted task has to survive a restart. This one would not.
+          (void)graph_.remove_task(submit.task.id);
+          ready_at_ms_.erase(submit.task.id);
+          if (new_workload) durable_.workloads.erase(submit.workload_id);
+          resp.accepted = false;
+          resp.error = "task could not be stored: " + saved.error().message();
+        } else {
+          register_state_locations(submit.task);
+          resp.accepted = true;
+          telemetry_task("task.submit", submit.task.id,
+                         Json::make_object()
+                             .set("workload", submit.workload_id.to_hex())
+                             .set("state", task_state_name(initial)));
+          if (initial == TaskState::Ready) {
+            telemetry_task("task.ready", submit.task.id, Json::make_object());
+          }
         }
-        persist();
       }
     }
   }
@@ -1650,8 +1762,9 @@ void Coordinator::handle_task_inspect(const CoreCommand& cmd) {
     resp.name = task->name;
     resp.task_class = task->task_class;
     resp.state = graph_.state(inspect.task_id);
-    resp.attempts = attempts_[inspect.task_id];
-    resp.retry_count = static_cast<uint32_t>(attempts_[inspect.task_id].size());
+    auto attempts = attempts_.find(inspect.task_id);
+    if (attempts != attempts_.end()) resp.attempts = attempts->second;
+    resp.retry_count = attempts_used(inspect.task_id);
     resp.workload_id_hex = task->workload.to_hex();
   }
   proto::BinaryWriter w;
@@ -1730,6 +1843,21 @@ void Coordinator::handle_task_cancel(const CoreCommand& cmd) {
         resp.error = r.error().message();
       } else {
         resp.cancelled = true;
+        // A dispatched attempt whose start was not reported yet is already on
+        // its node, which must not go on using the slot that is released here.
+        for (auto& a : attempts_[cancel.task_id]) {
+          if (!attempt_holds_authority(task_reservation_, a)) continue;
+          proto::AttemptCancel ac;
+          ac.attempt_id = a.id;
+          ac.reason = "task cancelled by client";
+          proto::BinaryWriter cw;
+          proto::serialize(cw, ac);
+          send_to_node(a.node_id, proto::kAttemptCancel, cw.bytes());
+          a.state = AttemptState::Cancelled;
+          a.failure_kind = FailureKind::Cancelled;
+          a.failure_reason = "cancelled";
+          a.completed_at_ms = now_millis();
+        }
         release_task_reservation(cancel.task_id);
         cancel_requested_.erase(cancel.task_id);
         telemetry_task("task.cancel", cancel.task_id, Json::make_object());
@@ -1913,15 +2041,16 @@ void Coordinator::handle_coordinator_shutdown(const CoreCommand& cmd) {
 // Sweep
 // ---------------------------------------------------------------------------
 void Coordinator::sweep() {
-  int64_t now = now_millis();
+  const int64_t now = now_millis();
+  const int64_t heard = std::min(now, processed_until_ms_);
 
   // Heartbeat timeouts -> node loss.
   std::vector<NodeId> lost;
   for (const auto& [id, rec] : nodes_) {
-    if (rec.connected && (now - rec.last_heartbeat_ms) > config_.heartbeat_timeout_ms) {
+    if (rec.connected && (heard - rec.last_heartbeat_ms) > config_.heartbeat_timeout_ms) {
       lost.push_back(id);
     }
-    if (!rec.connected && (now - rec.last_heartbeat_ms) > config_.heartbeat_timeout_ms &&
+    if (!rec.connected && (heard - rec.last_heartbeat_ms) > config_.heartbeat_timeout_ms &&
         rec.health != NodeHealth::Offline) {
       lost.push_back(id);
     }
@@ -1930,20 +2059,42 @@ void Coordinator::sweep() {
     handle_node_loss(id);
   }
 
-  // Dispatch timeout -> requeue.
+  // Dispatch timeout -> requeue within the retry budget.
   std::vector<ComputeTaskId> stale_dispatch;
   for (const auto& [tid, at] : dispatch_at_ms_) {
     if (graph_.state(tid) == TaskState::Dispatching &&
-        (now - at) > kDispatchTimeoutMs) {
+        (heard - at) > config_.dispatch_timeout_ms) {
       stale_dispatch.push_back(tid);
     }
   }
   for (const auto& tid : stale_dispatch) {
+    for (auto& a : attempts_[tid]) {
+      if (!attempt_holds_authority(task_reservation_, a)) continue;
+      // The node may still have it queued. It must not run next to the retry.
+      proto::AttemptCancel ac;
+      ac.attempt_id = a.id;
+      ac.reason = "dispatch timeout";
+      proto::BinaryWriter w;
+      proto::serialize(w, ac);
+      send_to_node(a.node_id, proto::kAttemptCancel, w.bytes());
+      a.state = AttemptState::Lost;
+      a.failure_kind = FailureKind::Timeout;
+      a.failure_reason = "dispatch timeout";
+      a.completed_at_ms = now;
+    }
     release_task_reservation(tid);
-    graph_.set_state(tid, TaskState::Ready);
-    ready_at_ms_[tid] = now;
     telemetry_task("attempt.dispatch_failed", tid,
                    Json::make_object().set("reason", "dispatch timeout"));
+    const ComputeTask* task = graph_.find(tid);
+    if (task && attempts_used(tid) < task->retry.max_attempts) {
+      graph_.set_state(tid, TaskState::Ready);
+      ready_at_ms_[tid] = now;
+    } else {
+      graph_.set_state(tid, TaskState::Lost);
+      graph_.set_state(tid, TaskState::Failed);
+      telemetry_task("task.fail", tid,
+                     Json::make_object().set("reason", "dispatch timeout"));
+    }
     persist();
   }
 
@@ -1964,7 +2115,7 @@ void Coordinator::sweep() {
     if (graph_.state(id) == TaskState::Ready ||
         graph_.state(id) == TaskState::Blocked ||
         graph_.state(id) == TaskState::RetryPending) {
-      if (now >= t->deadline_epoch_ms) {
+      if (unix_millis() >= t->deadline_epoch_ms) {
         release_task_reservation(id);
         graph_.set_state(id, TaskState::Expired);
         telemetry_task("task.expire", id, Json::make_object());
@@ -1996,6 +2147,8 @@ void Coordinator::sweep() {
 
   // Schedule ready tasks.
   schedule_ready_tasks();
+
+  if (persist_failed_ && now_millis() >= persist_retry_at_ms_) persist();
 }
 
 void Coordinator::handle_node_loss(const NodeId& node_id) {
@@ -2012,7 +2165,11 @@ void Coordinator::handle_node_loss(const NodeId& node_id) {
   }
   reservations_.release_all_for_node(node_id);
   telemetry_node("node.offline", node_id, Json::make_object());
+  requeue_attempts_of(node_id);
+  persist();
+}
 
+void Coordinator::requeue_attempts_of(const NodeId& node_id) {
   // Mark running attempts Lost and requeue. Only an attempt that still holds
   // its task's authority requeues the task: an older attempt on this node
   // that was already superseded must not pull the task (and its reservation)
@@ -2033,6 +2190,13 @@ void Coordinator::handle_node_loss(const NodeId& node_id) {
   for (const auto& tid : affected) {
     const ComputeTask* task = graph_.find(tid);
     if (!task) continue;
+    if (cancel_requested(tid)) {
+      graph_.set_state(tid, TaskState::Cancelled);
+      cancel_requested_.erase(tid);
+      release_task_reservation(tid);
+      telemetry_task("task.cancel", tid, Json::make_object());
+      continue;
+    }
     // The retry budget covers every attempt, however it ended.
     bool can_retry = task->retry.retry_on_node_loss &&
                      task->retry.max_attempts > 1 &&
@@ -2051,12 +2215,30 @@ void Coordinator::handle_node_loss(const NodeId& node_id) {
     }
     release_task_reservation(tid);
   }
-  persist();
 }
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+bool Coordinator::cancel_requested(const ComputeTaskId& task_id) const {
+  auto it = cancel_requested_.find(task_id);
+  return it != cancel_requested_.end() && it->second;
+}
+
+void Coordinator::register_state_locations(const ComputeTask& task) {
+  for (const auto& dep : task.state_dependencies) {
+    StateLocation loc;
+    loc.state_id = dep.state_id;
+    loc.generation = dep.generation;
+    loc.size_bytes = dep.size_bytes;
+    loc.resident_nodes = dep.resident_nodes;
+    loc.locality_quality = dep.locality_quality;
+    loc.transfer_estimate_seconds = dep.transfer_estimate_seconds;
+    loc.recompute_estimate_seconds = dep.recompute_estimate_seconds;
+    state_locality_.upsert(loc);
+  }
+}
+
 ExecutionAttempt* Coordinator::find_active_attempt(const ExecutionAttemptId& id) {
   for (auto& [tid, list] : attempts_) {
     (void)tid;

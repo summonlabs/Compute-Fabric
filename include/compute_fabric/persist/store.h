@@ -47,13 +47,17 @@ class Store {
                                              bool create_if_missing);
 
   Result<DurableState> load();
-  Result<void> save(const DurableState& state);
+  // Refuses a state that load() would refuse. On Windows the replacement is
+  // retried for up to `replace_wait_ms` while another program has the store
+  // file open.
+  Result<void> save(const DurableState& state, int64_t replace_wait_ms = 2000);
 
   const std::string& path() const { return path_; }
 
   static constexpr uint32_t kFormatVersion = 1;
-  // Maximum durable file size (defensive bound).
+  // Maximum durable file size and record count (defensive bounds).
   static constexpr uint64_t kMaxFileSize = 256u << 20;
+  static constexpr uint64_t kMaxRecords = 1u << 20;
 
  private:
   explicit Store(std::string path);

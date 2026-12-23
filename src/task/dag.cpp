@@ -109,7 +109,8 @@ bool TaskGraph::dependency_poisoned(const ComputeTaskId& id) const {
     auto sit = states_.find(d);
     if (sit == states_.end()) continue;
     if (sit->second == TaskState::Failed || sit->second == TaskState::Lost ||
-        sit->second == TaskState::Cancelled || sit->second == TaskState::Expired) {
+        sit->second == TaskState::Cancelled || sit->second == TaskState::Expired ||
+        sit->second == TaskState::Preempted) {
       return true;
     }
   }

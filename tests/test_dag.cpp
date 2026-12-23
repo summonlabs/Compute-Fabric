@@ -134,3 +134,19 @@ TEST(dag_dependents_tracking) {
   EXPECT_EQ(deps.size(), 1ull);
   EXPECT_EQ(deps[0], b.id);
 }
+
+TEST(dag_preempted_dependency_poisons) {
+  TaskGraph g;
+  auto a = mk_task(Id128::random());
+  auto b = mk_task(Id128::random());
+  b.dependencies = {a.id};
+  EXPECT_OK(g.add_task(a));
+  EXPECT_OK(g.add_task(b));
+  EXPECT_OK(g.set_state(a.id, TaskState::Ready));
+  EXPECT_OK(g.set_state(a.id, TaskState::Planning));
+  EXPECT_OK(g.set_state(a.id, TaskState::Reserved));
+  EXPECT_OK(g.set_state(a.id, TaskState::Dispatching));
+  EXPECT_OK(g.set_state(a.id, TaskState::Running));
+  EXPECT_OK(g.set_state(a.id, TaskState::Preempted));
+  EXPECT_TRUE(g.dependency_poisoned(b.id));
+}
