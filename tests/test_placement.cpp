@@ -357,3 +357,26 @@ TEST(placement_offline_and_draining_excluded) {
   EXPECT_EQ(*d.chosen_node, a);
   EXPECT_EQ(d.excluded.size(), 2ull);
 }
+
+TEST(placement_any_executor_uses_the_history_and_pressure_of_the_cpu) {
+  NodeId a = Id128(1, 0);
+  NodeId b = Id128(2, 0);
+  std::map<NodeId, NodeRecord> nodes;
+  nodes[a] = cpu_node(a, 4);
+  nodes[b] = cpu_node(b, 4);
+  ReservationRegistry resv;
+  StateLocalityRegistry state;
+  SchedulerPolicyEngine sched;
+  auto task = mk("t");
+  EXPECT_EQ(task.required_executor, ExecutorType::Any_);
+  // The coordinator records a run under the executor that was used.
+  sched.record_history({task.task_class, ExecutorType::Cpu, a}, 5.0, true, 0);
+  auto d = sched.place(task, nodes, resv, state);
+  EXPECT_TRUE(d.feasible);
+  EXPECT_EQ(*d.chosen_node, b);
+
+  EXPECT_TRUE(resv.try_reserve(nodes[b], 1, Id128::random(), ExecutorType::Cpu,
+                               4, 0).reservation.has_value());
+  CostModel model;
+  EXPECT_EQ(model.pressure_score(nodes[b], ExecutorType::Any_, resv), 1.0);
+}

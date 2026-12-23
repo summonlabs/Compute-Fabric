@@ -475,6 +475,12 @@ void NodeRuntime::send_started(const ExecutionAttemptId& id,
                                node_id_, 0, w.bytes()));
 }
 
+void NodeRuntime::send_outcome(const proto::Frame& frame) {
+  // The coordinator keeps an attempt active until its outcome arrives or the
+  // node is lost. One that cannot be sent has to end the connection.
+  if (send_frame(frame).failed()) terminate_transport();
+}
+
 void NodeRuntime::send_complete(const ExecutionAttemptId& id,
                                 const ComputeTaskId& task,
                                 const ReservationId& resv,
@@ -494,8 +500,8 @@ void NodeRuntime::send_complete(const ExecutionAttemptId& id,
   co.notes = out.notes;
   proto::BinaryWriter w;
   proto::serialize(w, co);
-  send_frame(proto::make_frame(proto::kAttemptComplete, proto::SenderKind::Node,
-                               node_id_, 0, w.bytes()));
+  send_outcome(proto::make_frame(proto::kAttemptComplete, proto::SenderKind::Node,
+                                 node_id_, 0, w.bytes()));
   send_release(resv, task);
 }
 
@@ -513,8 +519,8 @@ void NodeRuntime::send_failed(const ExecutionAttemptId& id,
   fa.duration_ms = duration_ms;
   proto::BinaryWriter w;
   proto::serialize(w, fa);
-  send_frame(proto::make_frame(proto::kAttemptFailed, proto::SenderKind::Node,
-                               node_id_, 0, w.bytes()));
+  send_outcome(proto::make_frame(proto::kAttemptFailed, proto::SenderKind::Node,
+                                 node_id_, 0, w.bytes()));
   send_release(resv, task);
 }
 
@@ -530,8 +536,8 @@ void NodeRuntime::send_cancelled(const ExecutionAttemptId& id,
   ca.reason = reason;
   proto::BinaryWriter w;
   proto::serialize(w, ca);
-  send_frame(proto::make_frame(proto::kAttemptCancelled, proto::SenderKind::Node,
-                               node_id_, 0, w.bytes()));
+  send_outcome(proto::make_frame(proto::kAttemptCancelled, proto::SenderKind::Node,
+                                 node_id_, 0, w.bytes()));
   send_release(resv, task);
 }
 

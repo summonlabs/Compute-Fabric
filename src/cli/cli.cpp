@@ -472,6 +472,10 @@ int cmd_workload_inspect(const CliArgs& a) {
     std::fprintf(stderr, "error: %s\n", r.error().to_string().c_str());
     return 2;
   }
+  if (!r.value().found) {
+    std::fprintf(stderr, "workload not found: %s\n", a.positionals[0].c_str());
+    return 1;
+  }
   std::printf("workload %s %s\n", r.value().workload_id.to_hex().c_str(),
               r.value().name.c_str());
   for (const auto& e : r.value().tasks) {

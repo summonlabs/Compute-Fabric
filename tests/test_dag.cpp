@@ -150,3 +150,19 @@ TEST(dag_preempted_dependency_poisons) {
   EXPECT_OK(g.set_state(a.id, TaskState::Preempted));
   EXPECT_TRUE(g.dependency_poisoned(b.id));
 }
+
+TEST(dag_long_dependency_chain_does_not_exhaust_the_stack) {
+  TaskGraph g;
+  const uint64_t n = 100000;
+  for (uint64_t i = 0; i < n; ++i) {
+    auto t = mk_task(Id128(1, i));
+    t.dependencies = {Id128(1, i + 1)};  // added later
+    EXPECT_OK(g.add_task(t));
+  }
+  EXPECT_OK(g.validate_dependencies(Id128(1, 0)));
+  // The task that closes the chain to a cycle is still found.
+  auto last = mk_task(Id128(1, n));
+  last.dependencies = {Id128(1, 0)};
+  auto r = g.add_task(last);
+  EXPECT_TRUE(r.failed() && r.error().code() == ErrorCode::DependencyCycle);
+}

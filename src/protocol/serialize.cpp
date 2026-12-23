@@ -6,6 +6,9 @@ namespace {
 
 constexpr uint32_t kMaxString = 1u << 20;
 constexpr uint32_t kMaxList = 1u << 16;
+// An exclusion names every missing tag and every forbidden entry of a task,
+// two full lists, next to the state of the node itself.
+constexpr uint32_t kMaxReasons = 3 * kMaxList;
 
 bool read_optional_id(BinaryReader& r, std::optional<ComputeTaskId>& out) {
   uint8_t present = 0;
@@ -410,7 +413,7 @@ Result<PlacementDecision> deserialize_placement(BinaryReader& r) {
     Exclusion e;
     if (!r.read_id(e.node_id)) return r.fail("placement excl node");
     uint32_t nr = 0;
-    if (!r.read_u32(nr) || nr > kMaxList) return r.fail("placement excl reason count");
+    if (!r.read_u32(nr) || nr > kMaxReasons) return r.fail("placement excl reason count");
     for (uint32_t j = 0; j < nr; ++j) {
       std::string reason;
       if (!r.read_string(reason, kMaxString)) return r.fail("placement excl reason");

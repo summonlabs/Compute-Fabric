@@ -1,7 +1,6 @@
 #include "compute_fabric/task/dag.h"
 
 #include <algorithm>
-#include <functional>
 
 namespace cf {
 
@@ -71,23 +70,36 @@ Result<void> TaskGraph::validate_dependencies(const ComputeTaskId& id) const {
   if (vit == tasks_.end()) {
     return Error(ErrorCode::TaskNotFound, "task not found in graph");
   }
-  // Cycle detection via recursion along dependency edges starting from id.
+  // Cycle detection along dependency edges starting from id. The path is kept
+  // on the heap: a chain can be longer than the thread stack allows for.
   // Forward references (deps not yet added) are terminated safely.
+  struct Visit {
+    ComputeTaskId id;
+    std::set<ComputeTaskId>::const_iterator next;
+    std::set<ComputeTaskId>::const_iterator end;
+  };
+  const std::set<ComputeTaskId> no_deps;
   std::map<ComputeTaskId, int> color;  // 0=white 1=gray 2=black
-  std::function<bool(const ComputeTaskId&)> dfs = [&](const ComputeTaskId& cur) -> bool {
+  std::vector<Visit> path;
+  auto enter = [&](const ComputeTaskId& cur) {
     color[cur] = 1;
     auto dit = deps_.find(cur);
-    if (dit != deps_.end()) {
-      for (const auto& d : dit->second) {
-        if (color[d] == 1) return true;       // back edge -> cycle
-        if (color[d] == 0 && dfs(d)) return true;
-      }
-    }
-    color[cur] = 2;
-    return false;
+    const auto& deps = dit != deps_.end() ? dit->second : no_deps;
+    path.push_back(Visit{cur, deps.begin(), deps.end()});
   };
-  if (dfs(id)) {
-    return Error(ErrorCode::DependencyCycle, "dependency cycle detected");
+  enter(id);
+  while (!path.empty()) {
+    Visit& cur = path.back();
+    if (cur.next == cur.end) {
+      color[cur.id] = 2;
+      path.pop_back();
+      continue;
+    }
+    const ComputeTaskId d = *cur.next++;
+    if (color[d] == 1) {  // back edge -> cycle
+      return Error(ErrorCode::DependencyCycle, "dependency cycle detected");
+    }
+    if (color[d] == 0) enter(d);
   }
   return {};
 }

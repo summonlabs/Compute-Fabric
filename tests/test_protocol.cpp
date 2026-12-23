@@ -243,6 +243,24 @@ TEST(protocol_placement_serialization_roundtrip) {
   EXPECT_NEAR(out.value().total_cost, 1.25, 1e-9);
 }
 
+TEST(protocol_placement_with_every_exclusion_reason_is_read_back) {
+  // A drained node that has none of the tags of a task with a full tag list.
+  // The store keeps such a decision and has to be readable at the next start.
+  PlacementDecision d;
+  Exclusion e;
+  e.node_id = Id128::random();
+  e.reasons.assign((1u << 16) + 1, std::string("missing required tag: t"));
+  d.excluded.push_back(e);
+  proto::BinaryWriter w;
+  proto::serialize_placement(w, d);
+  proto::BinaryReader r(w.bytes());
+  auto out = proto::deserialize_placement(r);
+  EXPECT_TRUE(out.ok());
+  if (out.ok()) {
+    EXPECT_EQ(out.value().excluded[0].reasons.size(), e.reasons.size());
+  }
+}
+
 TEST(protocol_bounds_truncated_payload) {
   // A reader over a truncated buffer must fail cleanly.
   proto::BinaryWriter w;

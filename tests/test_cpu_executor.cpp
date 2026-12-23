@@ -199,3 +199,10 @@ TEST(cpu_executor_repeated_lifecycle) {
     cpu.shutdown(false);
   }
 }
+
+TEST(cpu_hex_digest_covers_the_first_32_bytes) {
+  for (size_t size = 0; size <= 256; ++size) {
+    const std::vector<uint8_t> data(size, 0xAB);
+    EXPECT_EQ(hex_digest(data).size(), (size < 32 ? size : 32) * 2);
+  }
+}

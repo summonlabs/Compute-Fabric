@@ -9,10 +9,11 @@ namespace cf {
 
 std::string hex_digest(const std::vector<uint8_t>& data) {
   char buf[65];
-  for (size_t i = 0; i < data.size() && i < 32; ++i) {
+  const size_t count = data.size() < 32 ? data.size() : 32;
+  for (size_t i = 0; i < count; ++i) {
     std::snprintf(buf + i * 2, 3, "%02x", data[i]);
   }
-  buf[data.size() * 2] = '\0';
+  buf[count * 2] = '\0';
   return std::string(buf);
 }
 

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <limits>
 
 #include "compute_fabric/core/digest.h"
 #include "compute_fabric/core/logging.h"
@@ -24,8 +25,22 @@ constexpr int64_t kShutdownDrainTimeoutMs = 2000;
 constexpr size_t kMaxOutboundFrames = 256;
 constexpr size_t kMaxOutboundBytes = 16u << 20;  // 16 MiB per connection
 
+int io_timeout_ms(const CoordinatorConfig& config) {
+  return static_cast<int>(std::clamp<int64_t>(
+      config.command_timeout_ms, 1, std::numeric_limits<int>::max()));
+}
+
 size_t frame_wire_size(const proto::Frame& frame) {
   return static_cast<size_t>(proto::kHeaderSize) + frame.payload.size();
+}
+
+// A dispatch carries more fixed fields than the submission of the same task.
+size_t dispatch_payload_size(const ComputeTask& task) {
+  proto::DispatchAttempt dispatch;
+  dispatch.task = task;
+  proto::BinaryWriter w;
+  proto::serialize(w, dispatch);
+  return w.size();
 }
 
 template <typename Conn>
@@ -97,6 +112,15 @@ bool attempt_holds_authority(
   auto it = live_reservations.find(attempt.task_id);
   return it != live_reservations.end() &&
          it->second == attempt.reservation_id;
+}
+
+// Attempts and reservations are bound to one node session. Only the connection
+// of that node may report for them.
+bool reported_by_node(
+    const std::map<NodeId, std::shared_ptr<NodeConn>>& node_conns,
+    const NodeId& node_id, const std::shared_ptr<NodeConn>& reporter) {
+  auto it = node_conns.find(node_id);
+  return it != node_conns.end() && it->second == reporter;
 }
 
 }  // namespace
@@ -275,6 +299,11 @@ void Coordinator::run() {
 Result<void> Coordinator::persist() {
   durable_.tasks = graph_to_tasks();
   durable_.task_states = graph_states();
+  // A running task whose cancellation was accepted can only end as Cancelled,
+  // so a restart must not run it again.
+  for (const auto& [tid, requested] : cancel_requested_) {
+    if (requested) durable_.task_states[tid] = TaskState::Cancelled;
+  }
   durable_.attempts.clear();
   for (const auto& [tid, list] : attempts_) {
     for (const auto& a : list) {
@@ -449,7 +478,7 @@ void Coordinator::accept_client_loop() {
       conn->writer = std::thread([this, conn] { client_writer(conn); });
       conn->reader = std::thread([this, conn] {
         // handshake
-        auto h = conn->channel->recv_frame(5000, kMaxFrame);
+        auto h = conn->channel->recv_frame(io_timeout_ms(config_), kMaxFrame);
         if (h.failed()) {
           stop_connection(conn);
           retire_client_connection(conn);
@@ -577,7 +606,7 @@ void Coordinator::node_writer(std::shared_ptr<NodeConn> conn) {
               : 0;
       conn->writer_in_flight = true;
     }
-    auto r = conn->channel->send_frame(frame, 5000);
+    auto r = conn->channel->send_frame(frame, io_timeout_ms(config_));
     {
       std::lock_guard<std::mutex> lk(conn->wmu);
       conn->writer_in_flight = false;
@@ -610,7 +639,7 @@ void Coordinator::client_writer(std::shared_ptr<ClientConn> conn) {
               : 0;
       conn->writer_in_flight = true;
     }
-    auto r = conn->channel->send_frame(frame, 5000);
+    auto r = conn->channel->send_frame(frame, io_timeout_ms(config_));
     {
       std::lock_guard<std::mutex> lk(conn->wmu);
       conn->writer_in_flight = false;
@@ -629,7 +658,7 @@ void Coordinator::node_reader(std::shared_ptr<NodeConn> conn) {
   NodeId registered_node_id = Id128::zero();
   for (;;) {
     if (conn->stop.load()) break;
-    auto frame = conn->channel->recv_frame(5000, kMaxFrame);
+    auto frame = conn->channel->recv_frame(io_timeout_ms(config_), kMaxFrame);
     if (frame.failed()) {
       if (frame.error().code() == ErrorCode::Timeout && handshake_done) {
         continue;
@@ -752,7 +781,7 @@ void Coordinator::node_reader(std::shared_ptr<NodeConn> conn) {
 void Coordinator::client_reader(std::shared_ptr<ClientConn> conn) {
   for (;;) {
     if (conn->stop.load()) break;
-    auto frame = conn->channel->recv_frame(5000, kMaxFrame);
+    auto frame = conn->channel->recv_frame(io_timeout_ms(config_), kMaxFrame);
     if (frame.failed()) {
       if (frame.error().code() != ErrorCode::Timeout) break;
       continue;
@@ -1339,6 +1368,7 @@ void Coordinator::handle_attempt_started(const CoreCommand& cmd) {
   if (!active) return;
   if (active->coordinator_epoch != durable_.epoch) return;
   if (!attempt_holds_authority(task_reservation_, *active)) return;
+  if (!reported_by_node(node_conns_, active->node_id, cmd.node_conn)) return;
   active->state = AttemptState::Started;
   active->started_at_ms = st.started_at_ms;
   active->device = st.device;
@@ -1388,7 +1418,8 @@ void Coordinator::handle_attempt_complete(const CoreCommand& cmd) {
                      durable_.epoch);
     return;
   }
-  if (!attempt_holds_authority(task_reservation_, *active)) {
+  if (!attempt_holds_authority(task_reservation_, *active) ||
+      !reported_by_node(node_conns_, active->node_id, cmd.node_conn)) {
     // A known attempt that no longer owns its task: it was lost, timed out,
     // failed or cancelled, and the task may already be running under a newer
     // attempt. Its result must not commit the task, and it must not take the
@@ -1540,7 +1571,8 @@ void Coordinator::handle_attempt_failed(const CoreCommand& cmd) {
   }
   if (active->coordinator_epoch != durable_.epoch) return;
   if (active->state == AttemptState::Succeeded || active->committed) return;
-  if (!attempt_holds_authority(task_reservation_, *active)) {
+  if (!attempt_holds_authority(task_reservation_, *active) ||
+      !reported_by_node(node_conns_, active->node_id, cmd.node_conn)) {
     // A failure report from a superseded attempt (or a duplicate report) must
     // not fail or requeue the task, or release a newer attempt's reservation.
     proto::AttemptAck ack;
@@ -1631,6 +1663,7 @@ void Coordinator::handle_attempt_cancelled(const CoreCommand& cmd) {
   if (!active) return;
   if (active->coordinator_epoch != durable_.epoch) return;
   if (!attempt_holds_authority(task_reservation_, *active)) return;
+  if (!reported_by_node(node_conns_, active->node_id, cmd.node_conn)) return;
   active->state = AttemptState::Cancelled;
   active->failure_kind = FailureKind::Cancelled;
   active->failure_reason = ca.reason;
@@ -1646,13 +1679,16 @@ void Coordinator::handle_attempt_cancelled(const CoreCommand& cmd) {
 
 void Coordinator::handle_reservation_release(const CoreCommand& cmd) {
   const auto& rel = cmd.rel;
-  auto r = reservations_.find(rel.reservation_id);
-  if (r && r->coordinator_epoch == durable_.epoch) {
-    reservations_.release(rel.reservation_id);
-  }
   proto::ReservationReleaseAck ack;
   ack.reservation_id = rel.reservation_id;
   ack.accepted = true;
+  auto r = reservations_.find(rel.reservation_id);
+  if (r && !reported_by_node(node_conns_, r->node_id, cmd.node_conn)) {
+    ack.accepted = false;
+    ack.error = "reservation of another node";
+  } else if (r && r->coordinator_epoch == durable_.epoch) {
+    reservations_.release(rel.reservation_id);
+  }
   proto::BinaryWriter w;
   proto::serialize(w, ack);
   if (cmd.node_conn) {
@@ -1692,6 +1728,10 @@ void Coordinator::handle_task_submit(const CoreCommand& cmd) {
     // Nothing can be reserved for it, so it would wait forever.
     resp.accepted = false;
     resp.error = "task needs at least one executor slot";
+  } else if (dispatch_payload_size(submit.task) > proto::kMaxFramePayload) {
+    // Every node would close its connection on the dispatch frame.
+    resp.accepted = false;
+    resp.error = "task exceeds the frame limit";
   } else {
     // Dependency validation.
     bool missing = false;
@@ -1818,6 +1858,7 @@ void Coordinator::handle_task_cancel(const CoreCommand& cmd) {
     } else if (st == TaskState::Running) {
       // Cooperative cancellation.
       cancel_requested_[cancel.task_id] = true;
+      persist();
       resp.cancelled = true;
       resp.error = "cancel requested; will take effect cooperatively";
       // Best-effort cancel to the node.
@@ -2268,20 +2309,26 @@ void Coordinator::release_task_reservation(const ComputeTaskId& task_id) {
 }
 
 void Coordinator::on_task_succeeded_recursive(const ComputeTaskId& id) {
-  for (const auto& dep : graph_.dependents(id)) {
-    if (graph_.state(dep) == TaskState::Blocked &&
-        graph_.dependencies_satisfied(dep)) {
-      graph_.set_state(dep, TaskState::Ready);
-      ready_at_ms_[dep] = now_millis();
-      telemetry_task("task.ready", dep, Json::make_object());
-    }
-    if (graph_.dependency_poisoned(dep) &&
-        (graph_.state(dep) == TaskState::Blocked ||
-         graph_.state(dep) == TaskState::Submitted)) {
-      graph_.set_state(dep, TaskState::Failed);
-      telemetry_task("task.fail", dep,
-                     Json::make_object().set("reason", "dependency failed"));
-      on_task_succeeded_recursive(dep);
+  // A work list: the depth of a dependency chain is not bounded.
+  std::vector<ComputeTaskId> ended{id};
+  while (!ended.empty()) {
+    const ComputeTaskId current = ended.back();
+    ended.pop_back();
+    for (const auto& dep : graph_.dependents(current)) {
+      if (graph_.state(dep) == TaskState::Blocked &&
+          graph_.dependencies_satisfied(dep)) {
+        graph_.set_state(dep, TaskState::Ready);
+        ready_at_ms_[dep] = now_millis();
+        telemetry_task("task.ready", dep, Json::make_object());
+      }
+      if (graph_.dependency_poisoned(dep) &&
+          (graph_.state(dep) == TaskState::Blocked ||
+           graph_.state(dep) == TaskState::Submitted)) {
+        graph_.set_state(dep, TaskState::Failed);
+        telemetry_task("task.fail", dep,
+                       Json::make_object().set("reason", "dependency failed"));
+        ended.push_back(dep);
+      }
     }
   }
 }

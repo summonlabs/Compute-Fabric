@@ -80,7 +80,9 @@ std::vector<std::string> SchedulerPolicyEngine::exclusion_reasons(
   }
   for (const auto& rt : task.required_tags) {
     if (node.capacity.tags.count(rt) == 0) {
-      reasons.push_back("missing required tag: " + rt);
+      // A tag can have the longest text that a stored placement is read back
+      // with, so the reason must not repeat all of it.
+      reasons.push_back("missing required tag: " + rt.substr(0, 256));
     }
   }
   return reasons;
@@ -146,7 +148,7 @@ PlacementDecision SchedulerPolicyEngine::place(
       c.resource_pressure_score = b.resource_pressure_score;
     } else {
       double duration = task.estimated_duration_seconds;
-      auto hit = history_.find({task.task_class, task.required_executor, node.id});
+      auto hit = history_.find({task.task_class, c.executor, node.id});
       if (hit != history_.end() && hit->second.run_count > 0) {
         duration = hit->second.mean_duration_seconds;
       }

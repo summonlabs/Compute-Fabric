@@ -76,6 +76,7 @@ class NodeRuntime {
   void handle_dispatch(const proto::DispatchAttempt& msg);
   void handle_cancel(const proto::AttemptCancel& msg);
   void send_started(const ExecutionAttemptId& id, const std::string& device);
+  void send_outcome(const proto::Frame& frame);
   void send_complete(const ExecutionAttemptId& id, const ComputeTaskId& task,
                      const ReservationId& resv, const AttemptOutcome& out);
   void send_failed(const ExecutionAttemptId& id, const ComputeTaskId& task,

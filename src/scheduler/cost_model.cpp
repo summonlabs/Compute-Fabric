@@ -15,6 +15,8 @@ const ExecutorCapability* find_executor_cap(const NodeRecord& node,
 
 double CostModel::pressure_score(const NodeRecord& node, ExecutorType executor,
                                  const ReservationRegistry& reservations) const {
+  // Reservations are booked under the CPU executor that Any_ resolves to.
+  if (executor == ExecutorType::Any_) executor = ExecutorType::Cpu;
   const auto* cap = find_executor_cap(node, executor);
   if (cap == nullptr || cap->slots <= 0) return 1.0;
   uint32_t used_executor = reservations.used_slots(node.id, executor);

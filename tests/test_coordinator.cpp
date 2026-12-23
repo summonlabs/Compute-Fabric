@@ -799,6 +799,24 @@ struct ScriptedNode {
     return accepted(proto::kAttemptFailedAck);
   }
 
+  bool release(const proto::DispatchAttempt& d) {
+    proto::ReservationRelease rel;
+    rel.reservation_id = d.reservation_id;
+    rel.task_id = d.task.id;
+    rel.node_id = id;
+    rel.session_id = session.session_id;
+    rel.coordinator_epoch = d.coordinator_epoch;
+    proto::BinaryWriter w;
+    proto::serialize(w, rel);
+    (void)ch->send_message(proto::kReservationRelease, proto::SenderKind::Node,
+                           id, ++request, w.bytes(), 5000);
+    std::vector<uint8_t> payload;
+    if (!wait_for(proto::kReservationReleaseAck, &payload, 5000)) return false;
+    proto::BinaryReader r(payload);
+    auto ack = proto::deserialize_reservation_release_ack(r);
+    return ack.ok() && ack.value().accepted;
+  }
+
   bool accepted(uint16_t ack_type) {
     std::vector<uint8_t> payload;
     if (!wait_for(ack_type, &payload, 5000)) return false;
@@ -819,6 +837,7 @@ struct ScriptedFabric {
   uint16_t nport = 0;
   uint16_t cport = 0;
   int64_t dispatch_timeout_ms = 5000;
+  int64_t command_timeout_ms = 5000;
   std::string telemetry_path;
 
   void start() {
@@ -828,6 +847,7 @@ struct ScriptedFabric {
     cfg.client_port = 0;
     cfg.heartbeat_timeout_ms = 60000;  // scripted nodes never heartbeat
     cfg.dispatch_timeout_ms = dispatch_timeout_ms;
+    cfg.command_timeout_ms = command_timeout_ms;
     cfg.telemetry_path = telemetry_path;
     coord = std::make_unique<Coordinator>(cfg);
     auto ports = coord->start();
@@ -1352,6 +1372,39 @@ TEST(coordinator_new_session_of_a_node_ends_its_old_attempts) {
   replacement.leave();
 }
 
+TEST(coordinator_only_the_node_of_an_attempt_can_report_for_it) {
+  ScriptedFabric f;
+  f.start();
+  auto c = f.client();
+  auto task = retryable_task("reported-by-another-node", 2);
+  ScriptedNode owner;
+  EXPECT_TRUE(owner.join(f.nport));
+  EXPECT_TRUE(c->submit(task.workload, "w", task).value().accepted);
+  proto::DispatchAttempt d;
+  EXPECT_TRUE(owner.next_dispatch(d));
+  owner.started(d);
+  EXPECT_EQ(wait_state(*c, task.id, {TaskState::Running}, 5000), TaskState::Running);
+
+  // The ids of an attempt are no secret: every client can inspect them.
+  ScriptedNode other;
+  EXPECT_TRUE(other.join(f.nport));
+  EXPECT_FALSE(other.release(d));
+  EXPECT_EQ(c->status().value().reserved_count, 1u);
+  EXPECT_TRUE(other.cancelled(d));
+  EXPECT_FALSE(other.failed(d));
+  EXPECT_FALSE(other.complete(d, "other"));
+  EXPECT_EQ(c->inspect(task.id).value().state, TaskState::Running);
+
+  EXPECT_TRUE(owner.complete(d, "owner"));
+  EXPECT_TRUE(owner.release(d));
+  auto insp = c->inspect(task.id);
+  EXPECT_EQ(insp.value().state, TaskState::Succeeded);
+  EXPECT_EQ(insp.value().attempts.size(), 1ull);
+  EXPECT_EQ(insp.value().attempts[0].output_integrity, std::string("owner"));
+  other.leave();
+  owner.leave();
+}
+
 TEST(coordinator_disconnected_node_is_not_a_placement_candidate) {
   ScriptedFabric f;
   f.start();
@@ -1521,6 +1574,149 @@ TEST(coordinator_submit_that_cannot_be_stored_is_refused) {
 }
 #endif
 
+TEST(coordinator_silent_peer_is_dropped_after_the_command_timeout) {
+  ScriptedFabric f;
+  f.command_timeout_ms = 200;
+  f.start();
+  for (const uint16_t port : {f.cport, f.nport}) {
+    auto sock = net::TcpSocket::connect("127.0.0.1", port, 5000);
+    EXPECT_TRUE(sock.ok());
+    uint8_t byte = 0;
+    auto r = sock.value().recv_some(&byte, 1, 3000);
+    EXPECT_TRUE(r.failed() && r.error().code() == ErrorCode::ConnectionClosed);
+  }
+}
+
+TEST(coordinator_peer_that_does_not_read_is_dropped_after_the_command_timeout) {
+  ScriptedFabric f;  // no nodes: the tasks stay ready
+  f.command_timeout_ms = 200;
+  f.start();
+  auto c = f.client();
+  for (int i = 0; i < 5; ++i) {
+    auto task = mk_task("long-name");
+    task.name.assign(900000, 'n');
+    EXPECT_TRUE(c->submit(task.workload, "w", task).value().accepted);
+  }
+  auto sock = net::TcpSocket::connect("127.0.0.1", f.cport, 5000);
+  EXPECT_TRUE(sock.ok());
+  net::Channel ch(sock.take());
+  proto::Hello hello;
+  hello.role = "client";
+  proto::BinaryWriter hw;
+  proto::serialize(hw, hello);
+  EXPECT_OK(ch.send_message(proto::kHello, proto::SenderKind::Client,
+                            Id128::random(), 1, hw.bytes(), 5000));
+  // Three answers of 4.5 MB fit in the queue of the connection, not in the
+  // buffers of the socket.
+  proto::BinaryWriter lw;
+  proto::serialize(lw, proto::TaskList{});
+  for (uint64_t i = 2; i < 5; ++i) {
+    EXPECT_OK(ch.send_message(proto::kTaskList, proto::SenderKind::Client,
+                              Id128::random(), i, lw.bytes(), 5000));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+  int answers = 0;
+  while (ch.recv_frame(3000, proto::kMaxFramePayload).ok()) ++answers;
+  EXPECT_TRUE(answers < 3);
+}
+
+TEST(coordinator_restart_keeps_an_accepted_cancellation) {
+  ScriptedFabric f;
+  f.start();
+  auto task = retryable_task("cancelled-before-restart", 3);
+  {
+    auto c = f.client();
+    ScriptedNode node;
+    EXPECT_TRUE(node.join(f.nport));
+    EXPECT_TRUE(c->submit(task.workload, "w", task).value().accepted);
+    proto::DispatchAttempt d;
+    EXPECT_TRUE(node.next_dispatch(d));
+    node.started(d);
+    EXPECT_EQ(wait_state(*c, task.id, {TaskState::Running}, 5000), TaskState::Running);
+    auto r = c->cancel(task.id);
+    EXPECT_TRUE(r.ok() && r.value().cancelled);
+    // The coordinator ends before the node reports.
+    c->close();
+    f.coord->stop();
+    f.coord.reset();
+    node.leave();
+  }
+  f.start();
+  auto c = f.client();
+  EXPECT_EQ(c->inspect(task.id).value().state, TaskState::Cancelled);
+}
+
+TEST(coordinator_outcome_that_a_node_cannot_send_ends_the_attempt) {
+  ScriptedFabric f;
+  f.dispatch_timeout_ms = 60000;
+  f.start();
+  NodeConfig nc;
+  nc.coordinator_node_port = f.nport;
+  nc.label = "cannot-send";
+  nc.io_timeout_ms = 0;  // every send after the registration times out
+  nc.heartbeat_interval_ms = 60000;
+  NodeRuntime node(nc);
+  EXPECT_OK(node.start());
+  auto c = f.client();
+  auto task = mk_task("unreported");  // one attempt is allowed
+  EXPECT_TRUE(c->submit(task.workload, "w", task).value().accepted);
+  EXPECT_EQ(wait_state(*c, task.id, {TaskState::Failed}, 5000), TaskState::Failed);
+  EXPECT_EQ(c->status().value().reserved_count, 0u);
+  node.stop();
+}
+
+TEST(coordinator_long_required_tag_leaves_a_readable_store) {
+  ScriptedFabric f;
+  f.start();
+  auto c = f.client();
+  ScriptedNode node;
+  EXPECT_TRUE(node.join(f.nport));
+  auto tagged = mk_task("tagged");
+  tagged.required_tags = {std::string(1u << 20, 't')};
+  auto plain = mk_task("plain");
+  EXPECT_TRUE(c->submit(tagged.workload, "w", tagged).value().accepted);
+  EXPECT_TRUE(c->submit(plain.workload, "w", plain).value().accepted);
+  proto::DispatchAttempt d;
+  EXPECT_TRUE(node.next_dispatch(d));
+  node.started(d);
+  EXPECT_TRUE(node.complete(d, "plain"));
+  node.leave();
+  f.coord->stop();
+  auto store = Store::open(f.store_dir, false);
+  EXPECT_TRUE(store.ok());
+  auto state = store.value()->load();
+  EXPECT_TRUE(state.ok());
+  if (state.ok()) {
+    EXPECT_EQ(state.value().task_states[plain.id], TaskState::Succeeded);
+  }
+}
+
+TEST(coordinator_task_too_large_to_dispatch_is_refused) {
+  ScriptedFabric f;
+  f.start();
+  auto c = f.client();
+  // The submission fills its frame exactly; a dispatch adds more fixed fields.
+  auto task = mk_task("large");
+  auto payload_size = [&task] {
+    proto::TaskSubmit m;
+    m.task = task;
+    proto::BinaryWriter w;
+    proto::serialize(w, m);
+    return w.size();
+  };
+  const size_t part = 1000000;
+  while (payload_size() + part + 4 <= proto::kMaxFramePayload) {
+    task.preferred_tags.push_back(std::string(part, 'x'));
+  }
+  task.preferred_tags.push_back("");
+  task.preferred_tags.back().assign(proto::kMaxFramePayload - payload_size(), 'x');
+  EXPECT_EQ(payload_size(), static_cast<size_t>(proto::kMaxFramePayload));
+  auto r = c->submit(task.workload, "", task);
+  EXPECT_TRUE(r.ok());
+  EXPECT_FALSE(r.value().accepted);
+  EXPECT_STR_CONTAINS(r.value().error, "frame limit");
+}
+
 TEST(cli_task_and_workload_commands_use_the_given_id) {
   ScriptedFabric f;  // no nodes: the task stays ready
   f.start();
@@ -1534,6 +1730,14 @@ TEST(cli_task_and_workload_commands_use_the_given_id) {
   EXPECT_EQ(run_cli({"workload", "inspect", workload.c_str(), "--client-port", port.c_str()}), 0);
   EXPECT_EQ(run_cli({"task", "cancel", id.c_str(), "--client-port", port.c_str()}), 0);
   EXPECT_EQ(c->inspect(task.id).value().state, TaskState::Cancelled);
+}
+
+TEST(cli_workload_inspect_reports_an_unknown_workload) {
+  ScriptedFabric f;
+  f.start();
+  const std::string port = std::to_string(f.cport);
+  const std::string unknown = Id128::random().to_hex();
+  EXPECT_EQ(run_cli({"workload", "inspect", unknown.c_str(), "--client-port", port.c_str()}), 1);
 }
 
 TEST(cli_invalid_values_are_reported) {
